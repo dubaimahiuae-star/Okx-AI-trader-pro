@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">okx AI trader pro</string>
+    <string name="title_activity_main">okx AI trader pro</string>
+    <string name="package_name">com.mahi.okxaitrader</string>
+    <string name="custom_url_scheme">com.mahi.okxaitrader</string>
+</resources>
