@@ -18,18 +18,22 @@ export interface WatchPairDef {
 }
 
 export const WATCH_PAIRS: WatchPairDef[] = [
-  { instId: 'BTC-USDT', symbol: 'BTC', color: '#F59E0B', basePrice: 94250, volScale: 0.0028 },
-  { instId: 'ETH-USDT', symbol: 'ETH', color: '#6366F1', basePrice: 3285, volScale: 0.0034 },
-  { instId: 'SOL-USDT', symbol: 'SOL', color: '#0EA96B', basePrice: 214.5, volScale: 0.0052 },
-  { instId: 'XRP-USDT', symbol: 'XRP', color: '#0891B2', basePrice: 2.38, volScale: 0.0058 },
-  { instId: 'DOGE-USDT', symbol: 'DOGE', color: '#D97706', basePrice: 0.342, volScale: 0.0068 },
-  { instId: 'SUI-USDT', symbol: 'SUI', color: '#0284C7', basePrice: 4.12, volScale: 0.0064 },
-  { instId: 'PEPE-USDT', symbol: 'PEPE', color: '#16A34A', basePrice: 0.0000184, volScale: 0.0082 },
-  { instId: 'LINK-USDT', symbol: 'LINK', color: '#2563EB', basePrice: 23.4, volScale: 0.0049 },
-  { instId: 'AVAX-USDT', symbol: 'AVAX', color: '#E11D48', basePrice: 42.15, volScale: 0.0055 },
-  { instId: 'ARB-USDT', symbol: 'ARB', color: '#7C3AED', basePrice: 0.945, volScale: 0.006 },
+  { instId: 'BTC-USDT', symbol: 'BTC', color: '#F59E0B', basePrice: 94250, volScale: 0.02 },
+  { instId: 'ETH-USDT', symbol: 'ETH', color: '#6366F1', basePrice: 3285, volScale: 0.025 },
+  { instId: 'SOL-USDT', symbol: 'SOL', color: '#0EA96B', basePrice: 214, volScale: 0.035 },
+  { instId: 'XRP-USDT', symbol: 'XRP', color: '#0891B2', basePrice: 2.38, volScale: 0.03 },
+  { instId: 'DOGE-USDT', symbol: 'DOGE', color: '#D97706', basePrice: 0.38, volScale: 0.04 },
+  { instId: 'SUI-USDT', symbol: 'SUI', color: '#0284C7', basePrice: 4.12, volScale: 0.04 },
+  { instId: 'PEPE-USDT', symbol: 'PEPE', color: '#16A34A', basePrice: 0.00002, volScale: 0.05 },
+  { instId: 'LINK-USDT', symbol: 'LINK', color: '#2563EB', basePrice: 23, volScale: 0.03 },
+  { instId: 'AVAX-USDT', symbol: 'AVAX', color: '#E11D48', basePrice: 42, volScale: 0.035 },
+  { instId: 'ARB-USDT', symbol: 'ARB', color: '#7C3AED', basePrice: 0.94, volScale: 0.04 },
+  { instId: 'NEAR-USDT', symbol: 'NEAR', color: '#00C08B', basePrice: 5.5, volScale: 0.035 },
+  { instId: 'ADA-USDT', symbol: 'ADA', color: '#0033AD', basePrice: 0.95, volScale: 0.03 },
+  { instId: 'TON-USDT', symbol: 'TON', color: '#0098EA', basePrice: 5.8, volScale: 0.03 },
+  { instId: 'LTC-USDT', symbol: 'LTC', color: '#345D9D', basePrice: 105, volScale: 0.025 },
+  { instId: 'SHIB-USDT', symbol: 'SHIB', color: '#FFA409', basePrice: 0.000025, volScale: 0.05 },
 ];
-
 const OKX_BASE_URL = 'https://www.okx.com';
 
 function buildOkxHeaders(
