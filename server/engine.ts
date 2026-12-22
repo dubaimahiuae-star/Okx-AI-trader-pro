@@ -676,24 +676,12 @@ const dd = this.getCurrentDrawdownPct();
         baseSlPct: this.risk.stopLossPct,
         baseTpPct: this.risk.takeProfitPct,
       });
-    }
-  } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      this.pushFeed({
-        type: 'AI',
-        instId,
-        symbol: ticker.symbol,
-        title: 'Scan Cycle Error',
-        detail: msg,
-        source: 'Quant Engine',
-      });
-    } finally {
-      this.isScanning = false;
-      this.emit();
-    }
-  }
+}
+this.isScanning = false;
+this.emit();
+}
 
-  public async openPosition(params: {
+public async openPosition(params: {
     instId: string;
     side: PositionSide;
     stopLossPct?: number;
