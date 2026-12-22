@@ -500,27 +500,25 @@ export class TradingEngine {
     const eq = this.getTotalEquity();
     if (eq > this.peakEquity) this.peakEquity = eq;
     const dd = this.peakEquity > 0 ? ((this.peakEquity - eq) / this.peakEquity) * 100 : 0;
-    if (this.risk.trailingStopEnabled) {
-          const trailedSL = computeFeeSafeTrailingStop('LONG', pos.entryPrice, pos.highestPrice, pos.stopLossPrice);
-          if (trailedSL > pos.stopLossPrice) pos.stopLossPrice = trailedSL;
-        }
+    if (dd > this.maxDrawdownPct) this.maxDrawdownPct = dd;
+    return dd;
+  }
+
   private recordEquityPoint(): void {
     const now = Date.now();
-    if (this.risk.trailingStopEnabled) { const s = computeFeeSafeTrailingStop('LONG', pos.entryPrice, pos.highestPrice, pos.stopLossPrice); if (s > pos.stopLossPrice) pos.stopLossPrice = s; }
+    const eq = this.getTotalEquity();
     const dd = this.getCurrentDrawdownPct();
     this.equityCurve.push({
       time: now,
       equity: Number(eq.toFixed(2)),
       cash: Number(this.cashBalance.toFixed(2)),
       realizedPnl: Number(this.realizedPnl.toFixed(2)),
-      if (this.risk.trailingStopEnabled) {
-          const trailedSL = computeFeeSafeTrailingStop('SHORT', pos.entryPrice, pos.lowestPrice, pos.stopLossPrice);
-          if (trailedSL < pos.stopLossPrice) pos.stopLossPrice = trailedSL;
-        }
+      drawdownPct: Number(dd.toFixed(2)),
+    });
+    if (this.equityCurve.length > 120) {
       this.equityCurve.shift();
     }
   }
-
   private async updateOpenPositions(): Promise<void> {
     if (this.risk.trailingStopEnabled) { const s = computeFeeSafeTrailingStop('SHORT', pos.entryPrice, pos.lowestPrice, pos.stopLossPrice); if (s < pos.stopLossPrice) pos.stopLossPrice = s; }
       this.running = false;
