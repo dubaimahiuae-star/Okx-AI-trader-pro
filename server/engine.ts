@@ -75,13 +75,7 @@ interface ExitGuardConfig {
   macroRedThresholdPct: number;
 }
 
-const DEFAULT_EXIT_GUARD: ExitGuardConfig = {
-  minTrailArmPct: 0.007,
-  trailLockFraction: 0.55,
-  roundTripFeeBufferPct: 0.0025,
-  maxOverboughtRsi: 69,
-  maxSpreadBps: 14,
-  macroRedThresholdPct: -1.5,
+const DEFAULT_EXIT_GUARD: ExitGuardConfig & { maxSlPct: number; maxLossPct: number } = { minTrailArmPct: 0.007, trailLockFraction: 0.55, roundTripFeeBufferPct: 0.0025, maxOverboughtRsi: 69, maxSpreadBps: 14, macroRedThresholdPct: -1.5, maxSlPct: 1.5, maxLossPct: -8 };
 };
 
 function computeFeeSafeTrailingStop(
@@ -501,10 +495,7 @@ export class TradingDeskEngine {
         }
   private recordEquityPoint(): void {
     const now = Date.now();
-    const last = this.equityCurve[this.equityCurve.length - 1];
-    if (last && now - last.time < 2500) return;
-
-    const eq = this.getTotalEquity();
+    if (this.risk.trailingStopEnabled) { const s = computeFeeSafeTrailingStop('LONG', pos.entryPrice, pos.highestPrice, pos.stopLossPrice); if (s > pos.stopLossPrice) pos.stopLossPrice = s; }
     const dd = this.getCurrentDrawdownPct();
     this.equityCurve.push({
       time: now,
@@ -520,9 +511,7 @@ export class TradingDeskEngine {
   }
 
   private async updateOpenPositions(): Promise<void> {
-    const dd = this.getCurrentDrawdownPct();
-    if (dd >= this.risk.maxDailyDrawdownPct && !this.circuitBreakerActive) {
-      this.circuitBreakerActive = true;
+    if (this.risk.trailingStopEnabled) { const s = computeFeeSafeTrailingStop('SHORT', pos.entryPrice, pos.lowestPrice, pos.stopLossPrice); if (s < pos.stopLossPrice) pos.stopLossPrice = s; }
       this.running = false;
       this.pushFeed({
         type: 'RISK',
@@ -534,6 +523,7 @@ export class TradingDeskEngine {
       for (const pos of toClose) {
         await this.closePosition(pos.id, 'CIRCUIT_BREAKER');
       }
+    if (pos.unrealizedPnlPct <= DEFAULT_EXIT_GUARD.maxLossPct) exits.push({ id: pos.id, reason: 'STOP_LOSS' });
       void sendTelegramAlert(
         this.telegramCreds,
         `<b>OKX AI Trading Desk — CIRCUIT BREAKER</b>\nDrawdown reached ${dd.toFixed(2)}% (limit ${this.risk.maxDailyDrawdownPct.toFixed(1)}%). Bot auto-paused to protect capital.`
@@ -677,17 +667,11 @@ export class TradingDeskEngine {
           spreadBps: ticker.spreadBps,
           btcChangePct: btcPct,
           ethChangePct: ethPct,
-          isMemeOrHighBeta: isHighBeta,
-        });
-        if (guard.blocked) {
-          this.pushFeed({
-            type: 'SKIP',
-            instId,
-            symbol: ticker.symbol,
-            price: ticker.price,
-            title: 'LONG Blocked by Guard',
-            detail: guard.reason ?? 'Entry guard',
-            source: 'Risk Guard',
+          } else if (!openPos && !inCooldown && underMinuteCap && this.positions.length < this.risk.maxOpenPositions) {
+  const isHighBeta = ['BOME','BONK','DOGE','ARB','APT','FIL','SUI','AVAX'].includes(ticker.symbol);
+  const guard = shouldBlockEntry({ side: 'LONG', rsi: tech.rsi14, spreadBps: ticker.spreadBps, btcChangePct: this.tickers.get('BTC-USDT')?.changePct24h ?? 0, ethChangePct: this.tickers.get('ETH-USDT')?.changePct24h ?? 0, isMemeOrHighBeta: isHighBeta });
+  if (guard.blocked) this.pushFeed({ type: 'SKIP', instId, symbol: ticker.symbol, price: ticker.price, title: 'LONG Blocked', detail: guard.reason ?? 'Entry guard', source: 'Risk Guard', confidence: decision.confidence });
+  else await this.openPosition({ instId, side: 'LONG', stopLossPct: Math.min(decision.stopLossPct ?? DEFAULT_EXIT_GUARD.maxSlPct, DEFAULT_EXIT_GUARD.maxSlPct), takeProfitPct: decision.takeProfitPct, riskMultiplier: decision.riskMultiplier, confidence: decision.confidence, reason: decision.reason, source: decision.source });
             confidence: decision.confidence,
           });
         } else {
@@ -716,23 +700,11 @@ export class TradingDeskEngine {
           spreadBps: ticker.spreadBps,
           btcChangePct: btcPct,
           ethChangePct: ethPct,
-          isMemeOrHighBeta: isHighBeta,
-        });
-        if (guard.blocked) {
-          this.pushFeed({
-            type: 'SKIP',
-            instId,
-            symbol: ticker.symbol,
-            price: ticker.price,
-            title: 'SHORT Blocked by Guard',
-            detail: guard.reason ?? 'Entry guard',
-            source: 'Risk Guard',
-            confidence: decision.confidence,
-          });
-        } else {
-          await this.openPosition({
-            instId,
-            side: 'SHORT',
+          } else if (!openPos && this.risk.allowShorts && !inCooldown && underMinuteCap && this.positions.length < this.risk.maxOpenPositions) {
+  const isHighBeta = ['BOME','BONK','DOGE','ARB','APT','FIL','SUI','AVAX'].includes(ticker.symbol);
+  const guard = shouldBlockEntry({ side: 'SHORT', rsi: tech.rsi14, spreadBps: ticker.spreadBps, btcChangePct: this.tickers.get('BTC-USDT')?.changePct24h ?? 0, ethChangePct: this.tickers.get('ETH-USDT')?.changePct24h ?? 0, isMemeOrHighBeta: isHighBeta });
+  if (guard.blocked) this.pushFeed({ type: 'SKIP', instId, symbol: ticker.symbol, price: ticker.price, title: 'SHORT Blocked', detail: guard.reason ?? 'Entry guard', source: 'Risk Guard', confidence: decision.confidence });
+  else await this.openPosition({ instId, side: 'SHORT', stopLossPct: Math.min(decision.stopLossPct ?? DEFAULT_EXIT_GUARD.maxSlPct, DEFAULT_EXIT_GUARD.maxSlPct), takeProfitPct: decision.takeProfitPct, riskMultiplier: decision.riskMultiplier, confidence: decision.confidence, reason: decision.reason, source: decision.source });
             stopLossPct: decision.stopLossPct,
             takeProfitPct: decision.takeProfitPct,
             riskMultiplier: decision.riskMultiplier,
