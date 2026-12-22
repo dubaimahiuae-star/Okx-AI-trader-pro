@@ -66,7 +66,70 @@ function generateInitialCandles(basePrice: number, volScale: number, count = 60)
   }
   return candles;
 }
+interface ExitGuardConfig {
+  minTrailArmPct: number;
+  trailLockFraction: number;
+  roundTripFeeBufferPct: number;
+  maxOverboughtRsi: number;
+  maxSpreadBps: number;
+  macroRedThresholdPct: number;
+}
 
+const DEFAULT_EXIT_GUARD: ExitGuardConfig = {
+  minTrailArmPct: 0.007,
+  trailLockFraction: 0.55,
+  roundTripFeeBufferPct: 0.0025,
+  maxOverboughtRsi: 69,
+  maxSpreadBps: 14,
+  macroRedThresholdPct: -1.5,
+};
+
+function computeFeeSafeTrailingStop(
+  side: 'LONG' | 'SHORT',
+  entryPrice: number,
+  peakOrTroughPrice: number,
+  currentSl: number,
+  cfg: ExitGuardConfig = DEFAULT_EXIT_GUARD
+): number {
+  const movePct =
+    side === 'LONG'
+      ? (peakOrTroughPrice - entryPrice) / entryPrice
+      : (entryPrice - peakOrTroughPrice) / entryPrice;
+  if (movePct < Math.max(cfg.minTrailArmPct, cfg.roundTripFeeBufferPct * 2.5)) {
+    return currentSl;
+  }
+  if (side === 'LONG') {
+    const locked = entryPrice + (peakOrTroughPrice - entryPrice) * cfg.trailLockFraction;
+    const feeFloor = entryPrice * (1 + cfg.roundTripFeeBufferPct);
+    return Math.max(currentSl, locked, feeFloor);
+  }
+  const locked = entryPrice - (entryPrice - peakOrTroughPrice) * cfg.trailLockFraction;
+  const feeCeiling = entryPrice * (1 - cfg.roundTripFeeBufferPct);
+  return Math.min(currentSl, locked, feeCeiling);
+}
+
+function shouldBlockEntry(params: {
+  side: 'LONG' | 'SHORT';
+  rsi: number;
+  spreadBps: number;
+  btcChangePct: number;
+  ethChangePct: number;
+  isMemeOrHighBeta: boolean;
+}): { blocked: boolean; reason?: string } {
+  if (params.spreadBps > DEFAULT_EXIT_GUARD.maxSpreadBps) {
+    return { blocked: true, reason: `Spread ${params.spreadBps.toFixed(1)} bps > cap` };
+  }
+  if (params.side === 'LONG' && params.rsi >= DEFAULT_EXIT_GUARD.maxOverboughtRsi) {
+    return { blocked: true, reason: `Overbought RSI ${params.rsi.toFixed(1)}` };
+  }
+  const macroRed =
+    params.btcChangePct <= DEFAULT_EXIT_GUARD.macroRedThresholdPct &&
+    params.ethChangePct <= DEFAULT_EXIT_GUARD.macroRedThresholdPct;
+  if (macroRed && params.side === 'LONG' && params.isMemeOrHighBeta) {
+    return { blocked: true, reason: 'BTC & ETH red - skip high-beta LONG' };
+  }
+  return { blocked: false };
+}
 export class TradingDeskEngine {
   private running = true;
   private startedAt = Date.now();
@@ -432,10 +495,10 @@ export class TradingDeskEngine {
     const eq = this.getTotalEquity();
     if (eq > this.peakEquity) this.peakEquity = eq;
     const dd = this.peakEquity > 0 ? ((this.peakEquity - eq) / this.peakEquity) * 100 : 0;
-    if (dd > this.maxDrawdownPct) this.maxDrawdownPct = dd;
-    return dd;
-  }
-
+    if (this.risk.trailingStopEnabled) {
+          const trailedSL = computeFeeSafeTrailingStop('LONG', pos.entryPrice, pos.highestPrice, pos.stopLossPrice);
+          if (trailedSL > pos.stopLossPrice) pos.stopLossPrice = trailedSL;
+        }
   private recordEquityPoint(): void {
     const now = Date.now();
     const last = this.equityCurve[this.equityCurve.length - 1];
@@ -448,9 +511,10 @@ export class TradingDeskEngine {
       equity: Number(eq.toFixed(2)),
       cash: Number(this.cashBalance.toFixed(2)),
       realizedPnl: Number(this.realizedPnl.toFixed(2)),
-      drawdownPct: Number(dd.toFixed(3)),
-    });
-    if (this.equityCurve.length > 240) {
+      if (this.risk.trailingStopEnabled) {
+          const trailedSL = computeFeeSafeTrailingStop('SHORT', pos.entryPrice, pos.lowestPrice, pos.stopLossPrice);
+          if (trailedSL < pos.stopLossPrice) pos.stopLossPrice = trailedSL;
+        }
       this.equityCurve.shift();
     }
   }
@@ -603,32 +667,80 @@ export class TradingDeskEngine {
         }
       } else {
         decision = evaluateQuantDecision({
-          instId,
-          tech,
+          } else if (!openPos && !inCooldown && underMinuteCap && this.positions.length < this.risk.maxOpenPositions) {
+        const btcPct = this.tickers.get('BTC-USDT')?.changePct24h ?? 0;
+        const ethPct = this.tickers.get('ETH-USDT')?.changePct24h ?? 0;
+        const isHighBeta = ['BOME', 'BONK', 'DOGE', 'ARB', 'APT', 'FIL', 'SUI', 'AVAX'].includes(ticker.symbol);
+        const guard = shouldBlockEntry({
+          side: 'LONG',
+          rsi: tech.rsi14,
           spreadBps: ticker.spreadBps,
-          drawdownPct: dd,
-          maxDrawdownPct: this.risk.maxDailyDrawdownPct,
-          hasOpenPosition: Boolean(openPos),
-          allowShorts: this.risk.allowShorts,
-          baseSlPct: this.risk.stopLossPct,
-          baseTpPct: this.risk.takeProfitPct,
+          btcChangePct: btcPct,
+          ethChangePct: ethPct,
+          isMemeOrHighBeta: isHighBeta,
         });
-      }
-
-      const now = Date.now();
-      this.agents = this.agents.map((agent) => {
-        const vote = decision.agentVotes.find((v) => v.id === agent.id);
-        if (!vote) return agent;
-        return {
-          ...agent,
-          signal: vote.signal,
-          confidence: vote.confidence,
-          score: vote.score,
-          note: vote.note,
-          active: vote.signal === decision.action && decision.action !== 'SKIP',
-          lastFiredAt: now,
-        };
-      });
+        if (guard.blocked) {
+          this.pushFeed({
+            type: 'SKIP',
+            instId,
+            symbol: ticker.symbol,
+            price: ticker.price,
+            title: 'LONG Blocked by Guard',
+            detail: guard.reason ?? 'Entry guard',
+            source: 'Risk Guard',
+            confidence: decision.confidence,
+          });
+        } else {
+          await this.openPosition({
+            instId,
+            side: 'LONG',
+            stopLossPct: decision.stopLossPct,
+            takeProfitPct: decision.takeProfitPct,
+            riskMultiplier: decision.riskMultiplier,
+            confidence: decision.confidence,
+            reason: decision.reason,
+            source: decision.source,
+          } else if (
+        !openPos &&
+        this.risk.allowShorts &&
+        !inCooldown &&
+        underMinuteCap &&
+        this.positions.length < this.risk.maxOpenPositions
+      ) {
+        const btcPct = this.tickers.get('BTC-USDT')?.changePct24h ?? 0;
+        const ethPct = this.tickers.get('ETH-USDT')?.changePct24h ?? 0;
+        const isHighBeta = ['BOME', 'BONK', 'DOGE', 'ARB', 'APT', 'FIL', 'SUI', 'AVAX'].includes(ticker.symbol);
+        const guard = shouldBlockEntry({
+          side: 'SHORT',
+          rsi: tech.rsi14,
+          spreadBps: ticker.spreadBps,
+          btcChangePct: btcPct,
+          ethChangePct: ethPct,
+          isMemeOrHighBeta: isHighBeta,
+        });
+        if (guard.blocked) {
+          this.pushFeed({
+            type: 'SKIP',
+            instId,
+            symbol: ticker.symbol,
+            price: ticker.price,
+            title: 'SHORT Blocked by Guard',
+            detail: guard.reason ?? 'Entry guard',
+            source: 'Risk Guard',
+            confidence: decision.confidence,
+          });
+        } else {
+          await this.openPosition({
+            instId,
+            side: 'SHORT',
+            stopLossPct: decision.stopLossPct,
+            takeProfitPct: decision.takeProfitPct,
+            riskMultiplier: decision.riskMultiplier,
+            confidence: decision.confidence,
+            reason: decision.reason,
+            source: decision.source,
+          });
+        }
 
       this.scanner = {
         instId,
