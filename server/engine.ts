@@ -108,27 +108,37 @@ function shouldBlockEntry(params: {
   spreadBps: number;
   btcChangePct: number;
   ethChangePct: number;
+  function shouldBlockEntry(params: {
+  side: 'LONG' | 'SHORT';
+  rsi: number;
+  spreadBps: number;
+  btcChangePct: number;
+  ethChangePct: number;
   isMemeOrHighBeta: boolean;
-}): { blocked: boolean; reason?: string } {
-  if (params.spreadBps > DEFAULT_EXIT_GUARD.maxSpreadBps) {
-    return { blocked: true, reason: `Spread ${params.spreadBps.toFixed(1)} bps > cap` };
+}): { blocked: boolean; reason: string } {
+  if (params.spreadBps > 10) {
+    return { blocked: true, reason: `Sniper guard: spread ${params.spreadBps.toFixed(1)} bps > 10` };
   }
-  if (params.side === 'LONG' && params.rsi >= DEFAULT_EXIT_GUARD.maxOverboughtRsi) {
-    return { blocked: true, reason: `Overbought RSI ${params.rsi.toFixed(1)}` };
+  if (params.side === 'LONG') {
+    if (params.rsi >= 62) {
+      return { blocked: true, reason: `Sniper guard: LONG RSI ${params.rsi.toFixed(1)} >= 62` };
+    }
+    const macroRed =
+      params.btcChangePct <= DEFAULT_EXIT_GUARD.macroRedThresholdPct &&
+      params.ethChangePct <= DEFAULT_EXIT_GUARD.macroRedThresholdPct;
+    if (macroRed && params.isMemeOrHighBeta) {
+      return { blocked: true, reason: 'Sniper guard: BTC & ETH red - skip high-beta LONG' };
+    }
+  } else {
+    if (params.rsi <= 38) {
+      return { blocked: true, reason: `Sniper guard: SHORT RSI ${params.rsi.toFixed(1)} <= 38` };
+    }
+    if (params.btcChangePct >= 0.8) {
+      return { blocked: true, reason: `Sniper guard: BTC +${params.btcChangePct.toFixed(1)}% - skip SHORT` };
+    }
   }
-  const macroRed =
-    params.btcChangePct <= DEFAULT_EXIT_GUARD.macroRedThresholdPct &&
-    params.ethChangePct <= DEFAULT_EXIT_GUARD.macroRedThresholdPct;
-  if (macroRed && params.side === 'LONG' && params.isMemeOrHighBeta) {
-    return { blocked: true, reason: 'BTC & ETH red - skip high-beta LONG' };
-  }
-  return { blocked: false };
+  return { blocked: false, reason: '' };
 }
-export class TradingDeskEngine {
-  private running = true;
-  private startedAt = Date.now();
-  private dataSource: 'okx-live' | 'market-sim' = 'market-sim';
-  private dataSourceMessage = 'Initializing live OKX feed...';
   private selectedInstId = 'BTC-USDT';
   private scansCount = 0;
   private cashBalance = 120;
