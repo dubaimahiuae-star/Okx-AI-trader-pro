@@ -663,177 +663,31 @@ const dd = this.getCurrentDrawdownPct();
             source: 'Quant Engine',
           });
         } else {
-          this.geminiLastError = null;
+      decision = evaluateQuantDecision({
+        instId,
+        tech,
+        spreadBps: ticker.spreadBps,
+        drawdownPct: dd,
+        maxDrawdownPct: this.risk.maxDailyDrawdownPct,
+        equity,
+        winRatePct,
+        hasOpenPosition: Boolean(openPos),
+        allowShorts: this.risk.allowShorts,
+        baseSlPct: this.risk.stopLossPct,
+        baseTpPct: this.risk.takeProfitPct,
+      });
         }
-      } else {
-        decision = evaluateQuantDecision({
-          } else if (!openPos && !inCooldown && underMinuteCap && this.positions.length < this.risk.maxOpenPositions) {
-        const btcPct = this.tickers.get('BTC-USDT')?.changePct24h ?? 0;
-        const ethPct = this.tickers.get('ETH-USDT')?.changePct24h ?? 0;
-        const isHighBeta = ['BOME', 'BONK', 'DOGE', 'ARB', 'APT', 'FIL', 'SUI', 'AVAX'].includes(ticker.symbol);
-        const guard = shouldBlockEntry({
-          side: 'LONG',
-          rsi: tech.rsi14,
-          spreadBps: ticker.spreadBps,
-          btcChangePct: btcPct,
-          ethChangePct: ethPct,
-          } else if (!openPos && !inCooldown && underMinuteCap && this.positions.length < this.risk.maxOpenPositions) {
-  const isHighBeta = ['BOME','BONK','DOGE','ARB','APT','FIL','SUI','AVAX'].includes(ticker.symbol);
-  const guard = shouldBlockEntry({ side: 'LONG', rsi: tech.rsi14, spreadBps: ticker.spreadBps, btcChangePct: this.tickers.get('BTC-USDT')?.changePct24h ?? 0, ethChangePct: this.tickers.get('ETH-USDT')?.changePct24h ?? 0, isMemeOrHighBeta: isHighBeta });
-  if (guard.blocked) this.pushFeed({ type: 'SKIP', instId, symbol: ticker.symbol, price: ticker.price, title: 'LONG Blocked', detail: guard.reason ?? 'Entry guard', source: 'Risk Guard', confidence: decision.confidence });
-  else await this.openPosition({ instId, side: 'LONG', stopLossPct: Math.min(decision.stopLossPct ?? DEFAULT_EXIT_GUARD.maxSlPct, DEFAULT_EXIT_GUARD.maxSlPct), takeProfitPct: decision.takeProfitPct, riskMultiplier: decision.riskMultiplier, confidence: decision.confidence, reason: decision.reason, source: decision.source });
-            confidence: decision.confidence,
-          });
-        } else {
-          await this.openPosition({
-            instId,
-            side: 'LONG',
-            stopLossPct: decision.stopLossPct,
-            takeProfitPct: decision.takeProfitPct,
-            riskMultiplier: decision.riskMultiplier,
-            confidence: decision.confidence,
-            reason: decision.reason,
-            source: decision.source,
-          } else if (
-        !openPos &&
-        this.risk.allowShorts &&
-        !inCooldown &&
-        underMinuteCap &&
-        this.positions.length < this.risk.maxOpenPositions
-      ) {
-        const btcPct = this.tickers.get('BTC-USDT')?.changePct24h ?? 0;
-        const ethPct = this.tickers.get('ETH-USDT')?.changePct24h ?? 0;
-        const isHighBeta = ['BOME', 'BONK', 'DOGE', 'ARB', 'APT', 'FIL', 'SUI', 'AVAX'].includes(ticker.symbol);
-        const guard = shouldBlockEntry({
-          side: 'SHORT',
-          rsi: tech.rsi14,
-          spreadBps: ticker.spreadBps,
-          btcChangePct: btcPct,
-          ethChangePct: ethPct,
-          } else if (!openPos && this.risk.allowShorts && !inCooldown && underMinuteCap && this.positions.length < this.risk.maxOpenPositions) {
-  const isHighBeta = ['BOME','BONK','DOGE','ARB','APT','FIL','SUI','AVAX'].includes(ticker.symbol);
-  const guard = shouldBlockEntry({ side: 'SHORT', rsi: tech.rsi14, spreadBps: ticker.spreadBps, btcChangePct: this.tickers.get('BTC-USDT')?.changePct24h ?? 0, ethChangePct: this.tickers.get('ETH-USDT')?.changePct24h ?? 0, isMemeOrHighBeta: isHighBeta });
-  if (guard.blocked) this.pushFeed({ type: 'SKIP', instId, symbol: ticker.symbol, price: ticker.price, title: 'SHORT Blocked', detail: guard.reason ?? 'Entry guard', source: 'Risk Guard', confidence: decision.confidence });
-  else await this.openPosition({ instId, side: 'SHORT', stopLossPct: Math.min(decision.stopLossPct ?? DEFAULT_EXIT_GUARD.maxSlPct, DEFAULT_EXIT_GUARD.maxSlPct), takeProfitPct: decision.takeProfitPct, riskMultiplier: decision.riskMultiplier, confidence: decision.confidence, reason: decision.reason, source: decision.source });
-            stopLossPct: decision.stopLossPct,
-            takeProfitPct: decision.takeProfitPct,
-            riskMultiplier: decision.riskMultiplier,
-            confidence: decision.confidence,
-            reason: decision.reason,
-            source: decision.source,
-          });
-        }
-
-      this.scanner = {
+      } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.pushFeed({
+        type: 'AI',
         instId,
         symbol: ticker.symbol,
-        regime: tech.regime,
-        score: Math.round(decision.confidence),
-        rsi14: Number(tech.rsi14.toFixed(1)),
-        emaFast: tech.ema9,
-        emaSlow: tech.ema21,
-        macdHist: tech.macdHist,
-        atrPct: Number(tech.atrPct.toFixed(2)),
-        volumeRatio: Number(tech.volumeRatio.toFixed(2)),
-        spreadBps: Number(ticker.spreadBps.toFixed(1)),
-        recommendation: decision.action,
-        confidence: decision.confidence,
-        rationale: decision.reason,
-        source: decision.source,
-        evaluatedAt: now,
-      };
-
-      this.activeDecision = {
-        action: decision.action,
-        instId,
-        symbol: ticker.symbol,
-        confidence: decision.confidence,
-        reason: decision.reason,
-        source: decision.source,
-        price: ticker.price,
-        timestamp: now,
-      };
-
-      // Check execution gates
-      const inCooldown = now < this.cooldownUntil;
-      const underMinuteCap = this.getTradesInLastMinute() < this.risk.tradesPerMinute;
-
-      if (decision.action === 'BUY' && decision.confidence >= this.risk.minConfidence) {
-        if (openPos && openPos.side === 'SHORT') {
-          await this.closePosition(openPos.id, 'AI_EXIT');
-        } else if (!openPos && !inCooldown && underMinuteCap && this.positions.length < this.risk.maxOpenPositions) {
-          await this.openPosition({
-            instId,
-            side: 'LONG',
-            stopLossPct: decision.stopLossPct,
-            takeProfitPct: decision.takeProfitPct,
-            riskMultiplier: decision.riskMultiplier,
-            confidence: decision.confidence,
-            reason: decision.reason,
-            source: decision.source,
-          });
-        } else {
-          this.pushFeed({
-            type: 'SKIP',
-            instId,
-            symbol: ticker.symbol,
-            price: ticker.price,
-            title: 'BUY Filtered by Risk',
-            detail: inCooldown
-              ? 'Cooling down after consecutive losses'
-              : !underMinuteCap
-                ? `Reached ${this.risk.tradesPerMinute} trades/min limit`
-                : openPos
-                  ? 'Already holding position'
-                  : 'Max open positions reached',
-            source: 'Risk Guard',
-            confidence: decision.confidence,
-          });
-        }
-      } else if (decision.action === 'SELL' && decision.confidence >= this.risk.minConfidence) {
-        if (openPos && openPos.side === 'LONG') {
-          await this.closePosition(openPos.id, 'AI_EXIT');
-        } else if (
-          !openPos &&
-          this.risk.allowShorts &&
-          !inCooldown &&
-          underMinuteCap &&
-          this.positions.length < this.risk.maxOpenPositions
-        ) {
-          await this.openPosition({
-            instId,
-            side: 'SHORT',
-            stopLossPct: decision.stopLossPct,
-            takeProfitPct: decision.takeProfitPct,
-            riskMultiplier: decision.riskMultiplier,
-            confidence: decision.confidence,
-            reason: decision.reason,
-            source: decision.source,
-          });
-        } else {
-          this.pushFeed({
-            type: 'SKIP',
-            instId,
-            symbol: ticker.symbol,
-            price: ticker.price,
-            title: 'SELL Signal Skipped',
-            detail: decision.reason,
-            source: decision.source,
-            confidence: decision.confidence,
-          });
-        }
-      } else {
-        this.pushFeed({
-          type: 'SKIP',
-          instId,
-          symbol: ticker.symbol,
-          price: ticker.price,
-          title: `HOLD ${ticker.symbol}`,
-          detail: decision.reason,
-          source: decision.source,
-          confidence: decision.confidence,
-        });
-      }
+        title: 'Scan Cycle Error',
+        detail: msg,
+        source: 'Quant Engine',
+      });
+    }
     } finally {
       this.isScanning = false;
       this.emit();
