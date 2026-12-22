@@ -75,7 +75,13 @@ interface ExitGuardConfig {
   macroRedThresholdPct: number;
 }
 
-const DEFAULT_EXIT_GUARD: ExitGuardConfig & { maxSlPct: number; maxLossPct: number } = { minTrailArmPct: 0.007, trailLockFraction: 0.55, roundTripFeeBufferPct: 0.0025, maxOverboughtRsi: 69, maxSpreadBps: 14, macroRedThresholdPct: -1.5, maxSlPct: 1.5, maxLossPct: -8 };
+const DEFAULT_EXIT_GUARD: ExitGuardConfig = {
+  minTrailArmPct: 0.45,
+  trailLockFraction: 0.55,
+  roundTripFeeBufferPct: 0.14,
+  maxOverboughtRsi: 68,
+  maxSpreadBps: 12,
+  macroRedThresholdPct: -1.5,
 };
 
 function computeFeeSafeTrailingStop(
