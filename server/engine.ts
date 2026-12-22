@@ -114,12 +114,6 @@ function shouldBlockEntry(params: {
   spreadBps: number;
   btcChangePct: number;
   ethChangePct: number;
-  function shouldBlockEntry(params: {
-  side: 'LONG' | 'SHORT';
-  rsi: number;
-  spreadBps: number;
-  btcChangePct: number;
-  ethChangePct: number;
   isMemeOrHighBeta: boolean;
 }): { blocked: boolean; reason: string } {
   if (params.spreadBps > 10) {
