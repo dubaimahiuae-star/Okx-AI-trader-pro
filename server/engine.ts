@@ -520,28 +520,29 @@ export class TradingEngine {
     }
   }
   private async updateOpenPositions(): Promise<void> {
-    if (this.risk.trailingStopEnabled) { const s = computeFeeSafeTrailingStop('SHORT', pos.entryPrice, pos.lowestPrice, pos.stopLossPrice); if (s < pos.stopLossPrice) pos.stopLossPrice = s; }
+    
+const dd = this.getCurrentDrawdownPct();
+    if (dd >= this.risk.maxDailyDrawdownPct && this.positions.length > 0) {
+      this.circuitBreakerActive = true;
       this.running = false;
       this.pushFeed({
         type: 'RISK',
         title: 'Max Drawdown Circuit Breaker',
-        detail: `Paused bot at ${dd.toFixed(2)}% DD (limit ${this.risk.maxDailyDrawdownPct.toFixed(1)}%). Closing open exposure.`,
+        detail: `Paused bot at ${dd.toFixed(2)}% DD (limit ${this.risk.maxDailyDrawdownPct.toFixed(1)}%). Closing open positions.`,
         source: 'Risk Guard',
       });
       const toClose = [...this.positions];
       for (const pos of toClose) {
         await this.closePosition(pos.id, 'CIRCUIT_BREAKER');
       }
-    if (pos.unrealizedPnlPct <= DEFAULT_EXIT_GUARD.maxLossPct) exits.push({ id: pos.id, reason: 'STOP_LOSS' });
       void sendTelegramAlert(
         this.telegramCreds,
-        `<b>OKX AI Trading Desk — CIRCUIT BREAKER</b>\nDrawdown reached ${dd.toFixed(2)}% (limit ${this.risk.maxDailyDrawdownPct.toFixed(1)}%). Bot auto-paused to protect capital.`
+        `<b>OKX AI Trading Desk - CIRCUIT BREAKER</b><br>Drawdown reached ${dd.toFixed(2)}% (limit ${this.risk.maxDailyDrawdownPct.toFixed(1)}%).`,
       );
       return;
     }
 
     const exits: Array<{ id: string; reason: TradeRecord['exitReason'] }> = [];
-
     for (const pos of this.positions) {
       const ticker = this.tickers.get(pos.instId);
       if (!ticker) continue;
