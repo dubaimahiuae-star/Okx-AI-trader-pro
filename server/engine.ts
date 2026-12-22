@@ -676,9 +676,9 @@ const dd = this.getCurrentDrawdownPct();
         baseSlPct: this.risk.stopLossPct,
         baseTpPct: this.risk.takeProfitPct,
       });
-        }
-      } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+    }
+  }
+    } catch (err) {
       this.pushFeed({
         type: 'AI',
         instId,
