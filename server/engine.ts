@@ -139,7 +139,7 @@ function shouldBlockEntry(params: {
   }
   return { blocked: false, reason: '' };
 }
-export class TradingEngine {
+export class TradingDeskEngine {
   private selectedInstId = 'BTC-USDT';
   private scansCount = 0;
   private cashBalance = 120;
