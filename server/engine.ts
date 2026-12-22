@@ -677,15 +677,12 @@ const dd = this.getCurrentDrawdownPct();
         baseTpPct: this.risk.takeProfitPct,
       });
 }
-this.isScanning = false;
-this.emit();
-this.isScanning = false;
-    this.emit();
-  }
-}
+    } finally {
+      this.isScanning = false;
+      this.emit();
+    }
 
   public async openPosition(params: {
-    instId: string;
     side: PositionSide;
     stopLossPct?: number;
     takeProfitPct?: number;
