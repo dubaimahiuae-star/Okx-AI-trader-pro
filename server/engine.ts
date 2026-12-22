@@ -677,8 +677,8 @@ const dd = this.getCurrentDrawdownPct();
         baseTpPct: this.risk.takeProfitPct,
       });
     }
-  }
-    } catch (err) {
+  } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
       this.pushFeed({
         type: 'AI',
         instId,
@@ -687,7 +687,6 @@ const dd = this.getCurrentDrawdownPct();
         detail: msg,
         source: 'Quant Engine',
       });
-    }
     } finally {
       this.isScanning = false;
       this.emit();
