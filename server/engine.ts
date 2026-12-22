@@ -679,9 +679,12 @@ const dd = this.getCurrentDrawdownPct();
 }
 this.isScanning = false;
 this.emit();
+this.isScanning = false;
+    this.emit();
+  }
 }
 
-public async openPosition(params: {
+  public async openPosition(params: {
     instId: string;
     side: PositionSide;
     stopLossPct?: number;
