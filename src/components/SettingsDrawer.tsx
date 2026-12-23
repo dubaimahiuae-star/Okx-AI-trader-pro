@@ -41,13 +41,11 @@ export function SettingsDrawer({
   const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState<{ ok: boolean; msg: string } | null>(null);
 
-  // OKX form state (never persisted in localStorage)
   const [okxKey, setOkxKey] = useState('');
   const [okxSecret, setOkxSecret] = useState('');
   const [okxPassphrase, setOkxPassphrase] = useState('');
   const [okxSimulated, setOkxSimulated] = useState(credentials.okxSimulated);
 
-  // Telegram form state
   const [tgToken, setTgToken] = useState('');
   const [tgChatId, setTgChatId] = useState('');
 
@@ -57,8 +55,12 @@ export function SettingsDrawer({
   }, [initialTab, open]);
 
   useEffect(() => {
-    setDraft(risk);
-  }, [risk]);
+    if (open) {
+      setDraft(risk);
+    }
+    // Sync only when opening so 2s SSE ticks don't overwrite user edits
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
 
   if (!open) return null;
 
@@ -148,26 +150,27 @@ export function SettingsDrawer({
     });
   };
 
+  const inputClass =
+    'mt-1 w-full px-3 py-2 rounded-lg border border-[#1E2B3D] bg-[#060A11] text-[#E6EDF5] text-sm font-mono tabular-nums focus:outline-none focus:border-[#22D3EE]';
+
   return (
-    <div className="fixed inset-0 z-50 flex justify-end bg-[#0C1210]/30 backdrop-blur-[2px]">
-      <div className="w-full max-w-[460px] h-full bg-white border-l border-[#E2E8E4] flex flex-col shadow-2xl">
-        {/* Drawer Header */}
-        <div className="flex items-center justify-between px-5 py-4 border-b border-[#E2E8E4]">
+    <div className="fixed inset-0 z-50 flex justify-end bg-black/70 backdrop-blur-[3px]">
+      <div className="w-full max-w-[460px] h-full bg-[#090E16] border-l border-[#1A2536] flex flex-col shadow-2xl">
+        <div className="flex items-center justify-between px-5 py-4 border-b border-[#1A2536]">
           <div>
-            <h2 className="text-[15px] font-bold text-[#0C1210]">Desk Controls & Connections</h2>
-            <p className="text-[11px] text-[#5F7069]">Credentials remain strictly in server memory</p>
+            <h2 className="text-[15px] font-bold text-[#E6EDF5] font-mono">ASTRA CONTROLS & KEYS</h2>
+            <p className="text-[11px] text-[#7C8EA6]">Credentials remain strictly in server memory</p>
           </div>
           <button
             onClick={onClose}
-            className="p-2 rounded-lg text-[#5F7069] hover:bg-[#F1F5F3] hover:text-[#0C1210] transition-colors cursor-pointer"
+            className="p-2 rounded-lg text-[#7C8EA6] hover:bg-[#131C2B] hover:text-[#E6EDF5] transition-colors cursor-pointer"
             aria-label="Close settings"
           >
             <X size={18} />
           </button>
         </div>
 
-        {/* Tab switcher */}
-        <div className="flex items-center gap-1 px-5 py-2.5 bg-[#F6F8F7] border-b border-[#E2E8E4]">
+        <div className="flex items-center gap-1 px-5 py-2.5 bg-[#060A11] border-b border-[#1A2536]">
           {(
             [
               { id: 'risk', label: 'Risk & Bot', icon: Shield },
@@ -186,8 +189,8 @@ export function SettingsDrawer({
                 }}
                 className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   active
-                    ? 'bg-white text-[#0C1210] border border-[#DCE5E0] shadow-xs'
-                    : 'text-[#5F7069] hover:text-[#0C1210]'
+                    ? 'bg-[#111B2B] text-[#22D3EE] border border-[#22D3EE]/40'
+                    : 'text-[#7C8EA6] hover:text-[#E6EDF5]'
                 }`}
               >
                 <Icon size={13} />
@@ -197,48 +200,46 @@ export function SettingsDrawer({
           })}
         </div>
 
-        {/* Feedback Banner */}
         {feedback && (
           <div
             className={`mx-5 mt-3 px-3 py-2 rounded-lg text-xs font-medium border ${
               feedback.ok
-                ? 'bg-[#ECFDF5] text-[#065F46] border-[#A7F3D0]'
-                : 'bg-[#FFF1F2] text-[#9F1239] border-[#FECDD3]'
+                ? 'bg-[#10B981]/15 text-[#34D399] border-[#10B981]/40'
+                : 'bg-[#F43F5E]/15 text-[#FB7185] border-[#F43F5E]/40'
             }`}
           >
             {feedback.msg}
           </div>
         )}
 
-        {/* Drawer Content */}
         <div className="flex-1 overflow-y-auto px-5 py-4 space-y-5">
           {tab === 'risk' && (
             <>
               <div className="grid grid-cols-2 gap-3">
                 <label className="block">
-                  <span className="text-[11px] font-semibold text-[#5F7069]">Trades per Minute (N)</span>
+                  <span className="text-[11px] font-semibold text-[#7C8EA6]">Trades per Minute (N)</span>
                   <input
                     type="number"
                     min={1}
                     max={20}
                     value={draft.tradesPerMinute}
                     onChange={(e) => setDraft({ ...draft, tradesPerMinute: Number(e.target.value) })}
-                    className="mt-1 w-full px-3 py-2 rounded-lg border border-[#DCE5E0] text-sm font-mono tabular-nums focus:outline-none focus:border-[#0EA96B]"
+                    className={inputClass}
                   />
                 </label>
                 <label className="block">
-                  <span className="text-[11px] font-semibold text-[#5F7069]">Scan Interval (sec)</span>
+                  <span className="text-[11px] font-semibold text-[#7C8EA6]">Scan Interval (sec)</span>
                   <input
                     type="number"
                     min={3}
                     max={60}
                     value={draft.scanIntervalSec}
                     onChange={(e) => setDraft({ ...draft, scanIntervalSec: Number(e.target.value) })}
-                    className="mt-1 w-full px-3 py-2 rounded-lg border border-[#DCE5E0] text-sm font-mono tabular-nums focus:outline-none focus:border-[#0EA96B]"
+                    className={inputClass}
                   />
                 </label>
                 <label className="block">
-                  <span className="text-[11px] font-semibold text-[#5F7069]">Risk / Trade (%)</span>
+                  <span className="text-[11px] font-semibold text-[#7C8EA6]">Risk / Trade (%)</span>
                   <input
                     type="number"
                     step="0.25"
@@ -246,22 +247,22 @@ export function SettingsDrawer({
                     max={10}
                     value={draft.riskPerTradePct}
                     onChange={(e) => setDraft({ ...draft, riskPerTradePct: Number(e.target.value) })}
-                    className="mt-1 w-full px-3 py-2 rounded-lg border border-[#DCE5E0] text-sm font-mono tabular-nums focus:outline-none focus:border-[#0EA96B]"
+                    className={inputClass}
                   />
                 </label>
                 <label className="block">
-                  <span className="text-[11px] font-semibold text-[#5F7069]">Max Open Positions</span>
+                  <span className="text-[11px] font-semibold text-[#7C8EA6]">Max Open Positions</span>
                   <input
                     type="number"
                     min={1}
                     max={8}
                     value={draft.maxOpenPositions}
                     onChange={(e) => setDraft({ ...draft, maxOpenPositions: Number(e.target.value) })}
-                    className="mt-1 w-full px-3 py-2 rounded-lg border border-[#DCE5E0] text-sm font-mono tabular-nums focus:outline-none focus:border-[#0EA96B]"
+                    className={inputClass}
                   />
                 </label>
                 <label className="block">
-                  <span className="text-[11px] font-semibold text-[#5F7069]">Stop Loss (%)</span>
+                  <span className="text-[11px] font-semibold text-[#7C8EA6]">Stop Loss (%)</span>
                   <input
                     type="number"
                     step="0.1"
@@ -269,11 +270,11 @@ export function SettingsDrawer({
                     max={10}
                     value={draft.stopLossPct}
                     onChange={(e) => setDraft({ ...draft, stopLossPct: Number(e.target.value) })}
-                    className="mt-1 w-full px-3 py-2 rounded-lg border border-[#DCE5E0] text-sm font-mono tabular-nums focus:outline-none focus:border-[#0EA96B]"
+                    className={inputClass}
                   />
                 </label>
                 <label className="block">
-                  <span className="text-[11px] font-semibold text-[#5F7069]">Take Profit (%)</span>
+                  <span className="text-[11px] font-semibold text-[#7C8EA6]">Take Profit (%)</span>
                   <input
                     type="number"
                     step="0.1"
@@ -281,11 +282,11 @@ export function SettingsDrawer({
                     max={25}
                     value={draft.takeProfitPct}
                     onChange={(e) => setDraft({ ...draft, takeProfitPct: Number(e.target.value) })}
-                    className="mt-1 w-full px-3 py-2 rounded-lg border border-[#DCE5E0] text-sm font-mono tabular-nums focus:outline-none focus:border-[#0EA96B]"
+                    className={inputClass}
                   />
                 </label>
                 <label className="block">
-                  <span className="text-[11px] font-semibold text-[#5F7069]">Max Drawdown Stop (%)</span>
+                  <span className="text-[11px] font-semibold text-[#7C8EA6]">Max Drawdown Stop (%)</span>
                   <input
                     type="number"
                     step="0.5"
@@ -293,33 +294,33 @@ export function SettingsDrawer({
                     max={40}
                     value={draft.maxDailyDrawdownPct}
                     onChange={(e) => setDraft({ ...draft, maxDailyDrawdownPct: Number(e.target.value) })}
-                    className="mt-1 w-full px-3 py-2 rounded-lg border border-[#DCE5E0] text-sm font-mono tabular-nums focus:outline-none focus:border-[#0EA96B]"
+                    className={inputClass}
                   />
                 </label>
                 <label className="block">
-                  <span className="text-[11px] font-semibold text-[#5F7069]">Min AI Confidence (%)</span>
+                  <span className="text-[11px] font-semibold text-[#7C8EA6]">Min AI Confidence (%)</span>
                   <input
                     type="number"
                     min={45}
                     max={95}
                     value={draft.minConfidence}
                     onChange={(e) => setDraft({ ...draft, minConfidence: Number(e.target.value) })}
-                    className="mt-1 w-full px-3 py-2 rounded-lg border border-[#DCE5E0] text-sm font-mono tabular-nums focus:outline-none focus:border-[#0EA96B]"
+                    className={inputClass}
                   />
                 </label>
                 <label className="block">
-                  <span className="text-[11px] font-semibold text-[#5F7069]">Leverage (Paper / Sim)</span>
+                  <span className="text-[11px] font-semibold text-[#7C8EA6]">Leverage (Paper / Sim)</span>
                   <input
                     type="number"
                     min={1}
                     max={10}
                     value={draft.leverage}
                     onChange={(e) => setDraft({ ...draft, leverage: Number(e.target.value) })}
-                    className="mt-1 w-full px-3 py-2 rounded-lg border border-[#DCE5E0] text-sm font-mono tabular-nums focus:outline-none focus:border-[#0EA96B]"
+                    className={inputClass}
                   />
                 </label>
                 <label className="block">
-                  <span className="text-[11px] font-semibold text-[#5F7069]">Trailing Stop (%)</span>
+                  <span className="text-[11px] font-semibold text-[#7C8EA6]">Trailing Stop (%)</span>
                   <input
                     type="number"
                     step="0.05"
@@ -327,32 +328,32 @@ export function SettingsDrawer({
                     max={5}
                     value={draft.trailingStopPct}
                     onChange={(e) => setDraft({ ...draft, trailingStopPct: Number(e.target.value) })}
-                    className="mt-1 w-full px-3 py-2 rounded-lg border border-[#DCE5E0] text-sm font-mono tabular-nums focus:outline-none focus:border-[#0EA96B]"
+                    className={inputClass}
                   />
                 </label>
               </div>
 
               <div className="grid grid-cols-2 gap-3">
                 <label className="block">
-                  <span className="text-[11px] font-semibold text-[#5F7069]">Decision Engine</span>
+                  <span className="text-[11px] font-semibold text-[#7C8EA6]">Decision Engine</span>
                   <select
                     value={draft.engineMode}
                     onChange={(e) => setDraft({ ...draft, engineMode: e.target.value as RiskConfig['engineMode'] })}
-                    className="mt-1 w-full px-3 py-2 rounded-lg border border-[#DCE5E0] text-xs font-semibold bg-white focus:outline-none focus:border-[#0EA96B]"
+                    className="mt-1 w-full px-3 py-2 rounded-lg border border-[#1E2B3D] bg-[#060A11] text-[#E6EDF5] text-xs font-semibold focus:outline-none focus:border-[#22D3EE]"
                   >
-                    <option value="hybrid-ai">Hybrid (Gemini AI + Quant)</option>
-                    <option value="gemini-only">Gemini AI Only</option>
+                    <option value="hybrid-ai">Hybrid (Groq AI 5m + Quant)</option>
+                    <option value="gemini-only">Groq AI Every Scan</option>
                     <option value="quant-fast">Quant Fast Engine</option>
                   </select>
                 </label>
                 <label className="block">
-                  <span className="text-[11px] font-semibold text-[#5F7069]">Execution Venue</span>
+                  <span className="text-[11px] font-semibold text-[#7C8EA6]">Execution Venue</span>
                   <select
                     value={draft.executionMode}
                     onChange={(e) =>
                       setDraft({ ...draft, executionMode: e.target.value as RiskConfig['executionMode'] })
                     }
-                    className="mt-1 w-full px-3 py-2 rounded-lg border border-[#DCE5E0] text-xs font-semibold bg-white focus:outline-none focus:border-[#0EA96B]"
+                    className="mt-1 w-full px-3 py-2 rounded-lg border border-[#1E2B3D] bg-[#060A11] text-[#E6EDF5] text-xs font-semibold focus:outline-none focus:border-[#22D3EE]"
                   >
                     <option value="paper">Paper (Live OKX Prices)</option>
                     <option value="okx-demo">OKX Demo API (Simulated)</option>
@@ -362,28 +363,30 @@ export function SettingsDrawer({
               </div>
 
               <div className="flex items-center justify-between pt-1">
-                <label className="flex items-center gap-2 text-xs font-medium text-[#0C1210] cursor-pointer">
+                <label className="flex items-center gap-2 text-xs font-medium text-[#E6EDF5] cursor-pointer">
                   <input
                     type="checkbox"
                     checked={draft.trailingStopEnabled}
                     onChange={(e) => setDraft({ ...draft, trailingStopEnabled: e.target.checked })}
-                    className="accent-[#0EA96B]"
+                    className="accent-[#22D3EE]"
                   />
                   Trailing Stop Guard
                 </label>
-                <label className="flex items-center gap-2 text-xs font-medium text-[#0C1210] cursor-pointer">
+                <label className="flex items-center gap-2 text-xs font-medium text-[#E6EDF5] cursor-pointer">
                   <input
                     type="checkbox"
                     checked={draft.allowShorts}
                     onChange={(e) => setDraft({ ...draft, allowShorts: e.target.checked })}
-                    className="accent-[#0EA96B]"
+                    className="accent-[#22D3EE]"
                   />
                   Allow Short Entries
                 </label>
               </div>
 
               <div>
-                <div className="text-[11px] font-semibold text-[#5F7069] mb-2">Active OKX Watchlist</div>
+                <div className="text-[11px] font-semibold text-[#7C8EA6] mb-2">
+                  Active OKX Watchlist ({draft.enabledPairs.length} selected)
+                </div>
                 <div className="flex flex-wrap gap-1.5">
                   {tickers.map((t) => {
                     const active = draft.enabledPairs.includes(t.instId);
@@ -394,8 +397,8 @@ export function SettingsDrawer({
                         onClick={() => togglePair(t.instId)}
                         className={`px-2.5 py-1 rounded-md text-[11px] font-mono font-semibold border transition-colors cursor-pointer ${
                           active
-                            ? 'bg-[#0C1210] text-white border-[#0C1210]'
-                            : 'bg-white text-[#5F7069] border-[#DCE5E0] hover:border-[#0C1210]'
+                            ? 'bg-[#22D3EE]/15 text-[#22D3EE] border-[#22D3EE]/50'
+                            : 'bg-[#060A11] text-[#64748B] border-[#1A2536] hover:border-[#334155]'
                         }`}
                       >
                         {t.symbol}
@@ -408,14 +411,14 @@ export function SettingsDrawer({
               <button
                 onClick={handleSaveRisk}
                 disabled={saving}
-                className="w-full py-2.5 rounded-lg bg-[#0EA96B] hover:bg-[#098553] text-white text-sm font-semibold transition-colors flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+                className="w-full py-2.5 rounded-lg bg-[#10B981] hover:bg-[#059669] text-[#04100C] text-sm font-bold transition-colors flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
               >
                 <Check size={15} />
                 Apply Risk Settings
               </button>
 
-              <div className="pt-4 border-t border-[#E2E8E4]">
-                <div className="text-[11px] font-semibold text-[#5F7069] mb-2">Reset Paper Balance</div>
+              <div className="pt-4 border-t border-[#1A2536]">
+                <div className="text-[11px] font-semibold text-[#7C8EA6] mb-2">Reset Paper Balance</div>
                 <div className="flex items-center gap-2">
                   <input
                     type="number"
@@ -423,14 +426,14 @@ export function SettingsDrawer({
                     max={1000000}
                     value={resetCapital}
                     onChange={(e) => setResetCapital(e.target.value)}
-                    className="flex-1 px-3 py-2 rounded-lg border border-[#DCE5E0] text-sm font-mono tabular-nums focus:outline-none focus:border-[#0EA96B]"
+                    className="flex-1 px-3 py-2 rounded-lg border border-[#1E2B3D] bg-[#060A11] text-[#E6EDF5] text-sm font-mono tabular-nums focus:outline-none focus:border-[#22D3EE]"
                   />
                   <button
                     onClick={async () => {
                       await onResetAccount(Number(resetCapital) || 120);
                       setFeedback({ ok: true, msg: `Account reset to $${Number(resetCapital) || 120}.` });
                     }}
-                    className="px-3.5 py-2 rounded-lg border border-[#DCE5E0] hover:bg-[#F1F5F3] text-xs font-semibold text-[#0C1210] flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                    className="px-3.5 py-2 rounded-lg border border-[#1E2B3D] bg-[#0E1520] hover:bg-[#162030] text-xs font-semibold text-[#E6EDF5] flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
                   >
                     <RotateCcw size={13} />
                     Reset
@@ -442,25 +445,24 @@ export function SettingsDrawer({
 
           {tab === 'okx' && (
             <>
-              <div className="p-3.5 rounded-lg bg-[#F6F8F7] border border-[#E2E8E4] text-xs space-y-1">
+              <div className="p-3.5 rounded-lg bg-[#060A11] border border-[#1A2536] text-xs space-y-1">
                 <div className="flex items-center justify-between">
-                  <span className="font-semibold text-[#0C1210]">OKX API v5 Connection</span>
+                  <span className="font-semibold text-[#E6EDF5]">OKX API v5 Connection</span>
                   <span
                     className={`font-mono font-semibold ${
-                      credentials.okxConfigured ? 'text-[#0EA96B]' : 'text-[#7A8A83]'
+                      credentials.okxConfigured ? 'text-[#10B981]' : 'text-[#64748B]'
                     }`}
                   >
                     {credentials.okxConfigured ? `Connected (${credentials.okxKeyMasked})` : 'Not Connected'}
                   </span>
                 </div>
-                <p className="text-[#5F7069] leading-relaxed">
-                  Requests are signed server-side using HMAC-SHA256. Keys are kept strictly in server
-                  memory and are never returned to the browser or saved to localStorage.
+                <p className="text-[#7C8EA6] leading-relaxed">
+                  Requests are signed server-side using HMAC-SHA256. Keys stay strictly in server memory.
                 </p>
                 {credentials.okxLastTest && (
                   <p
                     className={`font-mono text-[11px] pt-1 ${
-                      credentials.okxLastTest.ok ? 'text-[#0EA96B]' : 'text-[#E11D48]'
+                      credentials.okxLastTest.ok ? 'text-[#10B981]' : 'text-[#F43F5E]'
                     }`}
                   >
                     Last check: {credentials.okxLastTest.message}
@@ -470,44 +472,44 @@ export function SettingsDrawer({
 
               <div className="space-y-3">
                 <label className="block">
-                  <span className="text-[11px] font-semibold text-[#5F7069]">OKX API Key</span>
+                  <span className="text-[11px] font-semibold text-[#7C8EA6]">OKX API Key</span>
                   <input
                     type="password"
                     autoComplete="off"
                     placeholder="Enter API key"
                     value={okxKey}
                     onChange={(e) => setOkxKey(e.target.value)}
-                    className="mt-1 w-full px-3 py-2 rounded-lg border border-[#DCE5E0] text-sm font-mono focus:outline-none focus:border-[#0EA96B]"
+                    className={inputClass}
                   />
                 </label>
                 <label className="block">
-                  <span className="text-[11px] font-semibold text-[#5F7069]">OKX Secret Key</span>
+                  <span className="text-[11px] font-semibold text-[#7C8EA6]">OKX Secret Key</span>
                   <input
                     type="password"
                     autoComplete="off"
                     placeholder="Enter secret key"
                     value={okxSecret}
                     onChange={(e) => setOkxSecret(e.target.value)}
-                    className="mt-1 w-full px-3 py-2 rounded-lg border border-[#DCE5E0] text-sm font-mono focus:outline-none focus:border-[#0EA96B]"
+                    className={inputClass}
                   />
                 </label>
                 <label className="block">
-                  <span className="text-[11px] font-semibold text-[#5F7069]">OKX Passphrase</span>
+                  <span className="text-[11px] font-semibold text-[#7C8EA6]">OKX Passphrase</span>
                   <input
                     type="password"
                     autoComplete="off"
                     placeholder="Enter passphrase"
                     value={okxPassphrase}
                     onChange={(e) => setOkxPassphrase(e.target.value)}
-                    className="mt-1 w-full px-3 py-2 rounded-lg border border-[#DCE5E0] text-sm font-mono focus:outline-none focus:border-[#0EA96B]"
+                    className={inputClass}
                   />
                 </label>
-                <label className="flex items-center gap-2 text-xs font-medium text-[#0C1210] cursor-pointer">
+                <label className="flex items-center gap-2 text-xs font-medium text-[#E6EDF5] cursor-pointer">
                   <input
                     type="checkbox"
                     checked={okxSimulated}
                     onChange={(e) => setOkxSimulated(e.target.checked)}
-                    className="accent-[#0EA96B]"
+                    className="accent-[#22D3EE]"
                   />
                   Use OKX Demo Trading header (x-simulated-trading: 1)
                 </label>
@@ -517,14 +519,14 @@ export function SettingsDrawer({
                 <button
                   onClick={handleSaveOkx}
                   disabled={saving}
-                  className="flex-1 py-2.5 rounded-lg bg-[#0C1210] hover:bg-[#1E2925] text-white text-xs font-semibold transition-colors cursor-pointer disabled:opacity-60"
+                  className="flex-1 py-2.5 rounded-lg bg-[#22D3EE] hover:bg-[#06B6D4] text-[#05070B] text-xs font-bold transition-colors cursor-pointer disabled:opacity-60"
                 >
                   Save to Server
                 </button>
                 <button
                   onClick={handleTestOkx}
                   disabled={saving || !credentials.okxConfigured}
-                  className="px-4 py-2.5 rounded-lg border border-[#DCE5E0] hover:bg-[#F1F5F3] text-xs font-semibold text-[#0C1210] cursor-pointer disabled:opacity-50"
+                  className="px-4 py-2.5 rounded-lg border border-[#1E2B3D] bg-[#0E1520] hover:bg-[#162030] text-xs font-semibold text-[#E6EDF5] cursor-pointer disabled:opacity-50"
                 >
                   Test Connection
                 </button>
@@ -536,7 +538,7 @@ export function SettingsDrawer({
                     await onClearOkx();
                     setFeedback({ ok: true, msg: 'OKX credentials cleared from server memory.' });
                   }}
-                  className="w-full py-2 rounded-lg border border-[#FECDD3] text-[#E11D48] hover:bg-[#FFF1F2] text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+                  className="w-full py-2 rounded-lg border border-[#F43F5E]/40 text-[#FB7185] hover:bg-[#F43F5E]/15 text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
                 >
                   <Trash2 size={13} />
                   Disconnect & Clear Keys
@@ -547,12 +549,12 @@ export function SettingsDrawer({
 
           {tab === 'telegram' && (
             <>
-              <div className="p-3.5 rounded-lg bg-[#F6F8F7] border border-[#E2E8E4] text-xs space-y-1">
+              <div className="p-3.5 rounded-lg bg-[#060A11] border border-[#1A2536] text-xs space-y-1">
                 <div className="flex items-center justify-between">
-                  <span className="font-semibold text-[#0C1210]">Telegram Instant Alerts</span>
+                  <span className="font-semibold text-[#E6EDF5]">Telegram Instant Alerts</span>
                   <span
                     className={`font-mono font-semibold ${
-                      credentials.telegramConfigured ? 'text-[#0EA96B]' : 'text-[#7A8A83]'
+                      credentials.telegramConfigured ? 'text-[#10B981]' : 'text-[#64748B]'
                     }`}
                   >
                     {credentials.telegramConfigured
@@ -560,14 +562,13 @@ export function SettingsDrawer({
                       : 'Not Configured'}
                   </span>
                 </div>
-                <p className="text-[#5F7069] leading-relaxed">
-                  Automatically sends formatted alerts with pair, entry/exit price, SL/TP, AI
-                  thesis, realized PnL, win rate, and drawdown whenever trades execute.
+                <p className="text-[#7C8EA6] leading-relaxed">
+                  Automatically sends trade open/close alerts with SL/TP, realized PnL, win rate, and drawdown.
                 </p>
                 {credentials.telegramLastStatus && (
                   <p
                     className={`font-mono text-[11px] pt-1 ${
-                      credentials.telegramLastStatus.ok ? 'text-[#0EA96B]' : 'text-[#E11D48]'
+                      credentials.telegramLastStatus.ok ? 'text-[#10B981]' : 'text-[#F43F5E]'
                     }`}
                   >
                     Last alert: {credentials.telegramLastStatus.message}
@@ -577,25 +578,25 @@ export function SettingsDrawer({
 
               <div className="space-y-3">
                 <label className="block">
-                  <span className="text-[11px] font-semibold text-[#5F7069]">Bot Token (@BotFather)</span>
+                  <span className="text-[11px] font-semibold text-[#7C8EA6]">Bot Token (@BotFather)</span>
                   <input
                     type="password"
                     autoComplete="off"
                     placeholder="123456789:AAH..."
                     value={tgToken}
                     onChange={(e) => setTgToken(e.target.value)}
-                    className="mt-1 w-full px-3 py-2 rounded-lg border border-[#DCE5E0] text-sm font-mono focus:outline-none focus:border-[#0EA96B]"
+                    className={inputClass}
                   />
                 </label>
                 <label className="block">
-                  <span className="text-[11px] font-semibold text-[#5F7069]">Chat ID</span>
+                  <span className="text-[11px] font-semibold text-[#7C8EA6]">Chat ID</span>
                   <input
                     type="text"
                     autoComplete="off"
                     placeholder="e.g. 987654321 or -100..."
                     value={tgChatId}
                     onChange={(e) => setTgChatId(e.target.value)}
-                    className="mt-1 w-full px-3 py-2 rounded-lg border border-[#DCE5E0] text-sm font-mono focus:outline-none focus:border-[#0EA96B]"
+                    className={inputClass}
                   />
                 </label>
               </div>
@@ -604,14 +605,14 @@ export function SettingsDrawer({
                 <button
                   onClick={handleSaveTelegram}
                   disabled={saving}
-                  className="flex-1 py-2.5 rounded-lg bg-[#0EA96B] hover:bg-[#098553] text-white text-xs font-semibold transition-colors cursor-pointer disabled:opacity-60"
+                  className="flex-1 py-2.5 rounded-lg bg-[#10B981] hover:bg-[#059669] text-[#04100C] text-xs font-bold transition-colors cursor-pointer disabled:opacity-60"
                 >
                   Save Telegram Alert
                 </button>
                 <button
                   onClick={handleTestTelegram}
                   disabled={saving || !credentials.telegramConfigured}
-                  className="px-4 py-2.5 rounded-lg border border-[#DCE5E0] hover:bg-[#F1F5F3] text-xs font-semibold text-[#0C1210] cursor-pointer disabled:opacity-50"
+                  className="px-4 py-2.5 rounded-lg border border-[#1E2B3D] bg-[#0E1520] hover:bg-[#162030] text-xs font-semibold text-[#E6EDF5] cursor-pointer disabled:opacity-50"
                 >
                   Send Test
                 </button>
@@ -623,7 +624,7 @@ export function SettingsDrawer({
                     await onClearTelegram();
                     setFeedback({ ok: true, msg: 'Telegram credentials cleared.' });
                   }}
-                  className="w-full py-2 rounded-lg border border-[#FECDD3] text-[#E11D48] hover:bg-[#FFF1F2] text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+                  className="w-full py-2 rounded-lg border border-[#F43F5E]/40 text-[#FB7185] hover:bg-[#F43F5E]/15 text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
                 >
                   <Trash2 size={13} />
                   Clear Telegram Credentials
