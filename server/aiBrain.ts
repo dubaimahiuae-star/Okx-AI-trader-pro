@@ -330,7 +330,7 @@ export function evaluateQuantDecision(params: {
 const GROQ_MODELS = [
   'openai/gpt-oss-120b',
   'openai/gpt-oss-20b',
-  'qwen/qwen3.8-27b',
+  
 ];
 let groqModelIndex = 0;
 
