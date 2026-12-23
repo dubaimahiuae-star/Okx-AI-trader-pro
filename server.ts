@@ -73,8 +73,24 @@ app.post('/api/bot/toggle', (req: Request, res: Response) => {
 app.post('/api/bot/scan', async (req: Request, res: Response) => {
   const { instId } = (req.body ?? {}) as { instId?: unknown };
   const target = typeof instId === 'string' && instId.trim() ? instId.trim() : undefined;
-  await engine.runAiScanCycle(target);
-  res.json({ ok: true, state: engine.getState() });
+  try {
+    const result = await engine.runAsScanCycle(target);
+    const state = engine.getState();
+    const latestFeed = Array.isArray((state as { feed?: Array<{ title?: string; detail?: string }> }).feed)
+      ? (state as { feed: Array<{ title?: string; detail?: string }> }).feed[0]
+      : undefined;
+    res.json({
+      ok: true,
+      message: latestFeed?.title || `Scan completed for ${target ?? 'active pair'}.`,
+      detail: latestFeed?.detail ?? null,
+      result: result ?? null,
+      state,
+    });
+  } catch (err) {
+    const error = err instanceof Error ? err.message : String(err);
+    console.error('[api/bot/scan] failed:', error);
+    res.status(500).json({ ok: false, error });
+  }
 });
 
 app.post('/api/bot/reset', (req: Request, res: Response) => {
