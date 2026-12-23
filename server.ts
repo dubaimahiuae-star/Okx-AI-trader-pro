@@ -76,12 +76,12 @@ app.post('/api/bot/scan', async (req: Request, res: Response) => {
   try {
     const engineAny = engine as unknown as Record<string, unknown>;
     const scanFn =
-      typeof engineAny.runScanCycle === 'function'
-        ? (engineAny.runScanCycle as (pair?: string) => Promise<unknown> | unknown)
+      typeof engineAny.runAiScanCycle === 'function'
+        ? (engineAny.runAiScanCycle as (pair?: string) => Promise<unknown> | unknown)
         : null;
 
     if (!scanFn) {
-      res.status(500).json({ ok: false, error: 'runScanCycle not found on engine' });
+      res.status(500).json({ ok: false, error: 'runAiScanCycle not found on engine' });
       return;
     }
 
