@@ -629,8 +629,7 @@ const dd = this.getCurrentDrawdownPct();
       const shouldUseGemini =
         hasGeminiApiKey() &&
         (this.risk.engineMode === 'gemini-only' ||
-          (this.risk.engineMode === 'hybrid-ai' && Date.now() - this.lastGeminiCallAt >= 18_000));
-
+          (this.risk.engineMode === 'hybrid-ai' && Date.now() - this.lastGeminiCallAt >= 300_000));
       let decision;
       if (shouldUseGemini) {
         this.lastGeminiCallAt = Date.now();
