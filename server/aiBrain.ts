@@ -475,7 +475,7 @@ export async function evaluateWithGeminiBrain(params: {
             action === 'SELL' && !params.hasOpenPosition && !params.allowShorts
               ? 'SKIP'
               : action,
-          confidence: Math.round(clamp(Number(parsed.confidence ?? 65), 35, 97)),
+          confidence: Math.round(clamp((Number(parsed.confidence ?? 0.65) <= 1 ? Number(parsed.confidence ?? 0.65) * 100 : Number(parsed.confidence ?? 65)), 35, 97)),
           stopLossPct: Number(
             clamp(Number(parsed.stopLossPct ?? params.baseSlPct), 0.3, 5).toFixed(2)
           ),
