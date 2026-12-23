@@ -410,34 +410,7 @@ export async function evaluateWithGeminiBrain(params: {
       `Act as a strict market-structure veto gate. Decide BUY, SELL, or SKIP based on capital preservation, liquidity, and chop avoidance.`,
     ].join('\n');
 
-    const interaction = await aiClient.interactions.create({
-      model: 'gemini-helium',
-      system_instruction:
-        'You are a professional crypto market-structure trader acting as the final veto gate for an automated OKX desk. Do NOT blindly follow RSI, EMA, or the Quant Pre-Signal. Before approving BUY or SELL, evaluate: (1) Liquidity & Stop-Hunts: Avoid entering directly into extended BB %B extremes or low-ATR chop where wicks hunt stops. (2) Order Blocks & Momentum: Require clean displacement (volume >= 1.0x and aligned 5m/15m momentum) rather than chasing exhaustion. (3) Session Memory: If Recent Outcomes show recent losses, drawdown is rising, or ATR is weak/choppy, strongly prefer SKIP. (4) Risk: Never widen SL excessively; keep risk tight. When edge is unclear, output SKIP.',
-      input: prompt,
-      generation_config: {
-        thinking_level: 'medium',
-      },
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: {
-          type: 'object',
-          properties: {
-            action: { type: 'string', enum: ['BUY', 'SELL', 'SKIP'] },
-            confidence: { type: 'number' },
-            stopLossPct: { type: 'number' },
-            takeProfitPct: { type: 'number' },
-            riskMultiplier: { type: 'number' },
-            reason: { type: 'string' },
-          },
-          required: ['action', 'confidence', 'stopLossPct', 'takeProfitPct', 'riskMultiplier', 'reason'],
-        },
-      },
-      store: false,
-    });
-
-    const raw = interaction.output_text?.trim();
+    throw new Error('Gemini disabled - using Groq only');
     if (!raw) {
       throw new Error('Gemini returned empty decision payload.');
     }
@@ -475,7 +448,7 @@ export async function evaluateWithGeminiBrain(params: {
       message.includes('RESOURCE_EXHAUSTED') ||
       message.toLowerCase().includes('quota');
 
-    if (isRateLimit && (process.env.GROQ_API_KEY || process.env['okx-api-key']) && prompt) {
+    if ((process.env.GROQ_API_KEY || process.env['okx-api-key']) && prompt) {
       try {
         const groqRaw = await callGroqFallback(prompt);
         const cleaned = groqRaw.replace(/```json|```/g, '').trim();
