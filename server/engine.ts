@@ -191,7 +191,7 @@ export class TradingDeskEngine {
     trailingStopEnabled: true,
     trailingStopPct: 0.55,
     maxDailyDrawdownPct: 6.5,
-    minConfidence: 70,
+    minConfidence: 70, // BOT RULE: Minimum confidence needed before opening a trade (70 = strict, lower to ~60 if testing)
     cooldownLosses: 3,
     cooldownSec: 45,
     engineMode: 'hybrid-ai',
@@ -212,7 +212,7 @@ export class TradingDeskEngine {
     action: 'SKIP',
     instId: 'BTC-USDT',
     symbol: 'BTC',
-    confidence: 62,
+    confidence: 62, // FALLBACK/DEFAULT: Starting confidence before a real Groq scan overwrites it
     reason: 'Calibrating 16 specialist agents on OKX orderflow.',
     source: 'Quant Engine',
     price: 94250,
@@ -232,7 +232,7 @@ export class TradingDeskEngine {
     volumeRatio: 1.0,
     spreadBps: 1.2,
     recommendation: 'SKIP',
-    confidence: 62,
+    confidence: 62, // FALLBACK/DEFAULT: Placeholder confidence on the scanner card until live scan data replaces it
     rationale: 'Scanning OKX spot liquidity and momentum.',
     source: 'Quant Engine',
     evaluatedAt: Date.now(),
@@ -272,7 +272,7 @@ export class TradingDeskEngine {
     this.agents = BASE_AGENT_DEFS.map((def) => ({
       ...def,
       signal: 'SKIP',
-      confidence: 58,
+      confidence: 50, // STARTUP VALUE: Initial confidence for each agent before first market scan
       score: 0,
       note: 'Awaiting initial sweep',
       active: false,
@@ -639,38 +639,39 @@ const dd = this.getCurrentDrawdownPct();
         (this.risk.engineMode === 'gemini-only' ||
           (this.risk.engineMode === 'hybrid-ai' && Date.now() - this.lastGeminiCallAt >= 300_000));
       let decision;
-      if (shouldUseGemini) {
-        this.lastGeminiCallAt = Date.now();
-        const recent = this.trades
-          .slice(0, 5)
-          .map((t) => `${t.symbol} ${t.side} ${t.pnlUsd >= 0 ? '+' : ''}$${t.pnlUsd.toFixed(2)}`)
-          .join(', ');
-        decision = await evaluateWithGeminiBrain({
+      if (shouldUseGemini) { // AI PATH: Only runs when AI is enabled and cooldown passed
+      this.lastGeminiCallAt = Date.now(); // TIMER: Records when the last AI call happened
+      const recent = this.trades // HISTORY: Takes the last 5 closed trades for context
+        .slice(0, 5)
+        .map((t) => `${t.symbol} ${t.side} ${t.pnlUsd >= 0 ? '+' : ''}${t.pnlUsd.toFixed(2)}`)
+        .join(', ');
+      decision = await evaluateWithGeminiBrain({ // ASK AI: Sends market data to get a buy/sell/skip decision
+        instId,
+        tech,
+        spreadBps: ticker.spreadBps,
+        drawdownPct: dd,
+        maxDrawdownPct: this.risk.maxDailyDrawdownPct,
+        equity,
+        winRatePct,
+        recentTradesSummary: recent || 'No closed trades yet',
+        hasOpenPosition: Boolean(openPos),
+        allowShorts: this.risk.allowShorts,
+        baseSlPct: this.risk.stopLossPct,
+        baseTpPct: this.risk.takeProfitPct,
+      });
+      if (decision.error) { // ERROR CHECK: If AI failed, save error and note fallback
+        this.geminiLastError = decision.error;
+        this.pushFeed({
+          type: 'AI',
           instId,
-          tech,
-          spreadBps: ticker.spreadBps,
-          drawdownPct: dd,
-          maxDrawdownPct: this.risk.maxDailyDrawdownPct,
-          equity,
-          winRatePct,
-          recentTradesSummary: recent || 'No closed trades yet',
-          hasOpenPosition: Boolean(openPos),
-          allowShorts: this.risk.allowShorts,
-          baseSlPct: this.risk.stopLossPct,
-          baseTpPct: this.risk.takeProfitPct,
+          symbol: ticker.symbol,
+          title: 'Gemini AI Error',
+          detail: `${decision.error} — Quant Engine fallback applied.`,
+          source: 'Quant Engine',
         });
-        if (decision.error) {
-          this.geminiLastError = decision.error;
-          this.pushFeed({
-            type: 'AI',
-            instId,
-            symbol: ticker.symbol,
-            title: 'Gemini AI Error',
-            detail: `${decision.error} — Quant Engine fallback applied.`,
-            source: 'Quant Engine',
-          });
-        } else {
-      decision = evaluateQuantDecision({
+      }
+    } else { // FALLBACK PATH: Skips AI and uses basic math rules (often where repeated 62% comes from)
+      decision = evaluateQuantDecision({ // MATH ENGINE: Backup decision when AI is not used
         instId,
         tech,
         spreadBps: ticker.spreadBps,
@@ -683,7 +684,12 @@ const dd = this.getCurrentDrawdownPct();
         baseSlPct: this.risk.stopLossPct,
         baseTpPct: this.risk.takeProfitPct,
       });
-}
+    }
+```[cite: 26]
+
+### What to do next
+1. **Check `shouldUseGemini` (lines 637–641)**—if you removed Gemini, `hasGeminiApiKey()` or `engineMode` is probably making `shouldUseGemini` false so it drops into the `else` math fallback[cite: 26].
+2. If you want **every scan** to use your Groq/AI path instead of falling back to `evaluateQuantDecision`, ask Google AI Studio: *"In `server/engine.ts` around lines 637–686, update `shouldUseGemini` / the `else` branch so scans use Groq AI instead of falling back to `evaluateQuantDecision`, and show the real `decision.source` in the feed."*[cite: 1, 26]
     }
   } finally {
     this.isScanning = false;
@@ -787,7 +793,7 @@ const dd = this.getCurrentDrawdownPct();
       unrealizedPnl: -feeUsd,
       unrealizedPnlPct: (-feeUsd / marginUsd) * 100,
       openedAt: Date.now(),
-      confidence: params.confidence ?? 80,
+      confidence: params.confidence ?? 80, // MANUAL ENTRY: Uses your scan/trade confidence, or 80 if none was passed
       reason: params.reason ?? 'Manual trading desk execution',
       source: params.source ?? 'Manual',
       orderId,
