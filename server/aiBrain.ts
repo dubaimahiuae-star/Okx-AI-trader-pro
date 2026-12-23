@@ -327,7 +327,48 @@ export function evaluateQuantDecision(params: {
     agentVotes,
   };
 }
+const GROQ_MODELS = [
+  'openai/gpt-oss-120b',
+  'openai/gpt-oss-20b',
+  'qwen/qwen3.8-27b',
+];
+let groqModelIndex = 0;
 
+async function callGroqFallback(prompt: string): Promise<string> {
+  const apiKey = process.env.GROQ_API_KEY;
+  if (!apiKey) throw new Error('GROQ_API_KEY is not set');
+
+  const model = GROQ_MODELS[groqModelIndex % GROQ_MODELS.length];
+  groqModelIndex += 1;
+
+  const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      model,
+      messages: [
+        {
+          role: 'system',
+          content:
+            'Return ONLY valid JSON with keys: action ("BUY"|"SELL"|"SKIP"), confidence (number), stopLossPct (number), takeProfitPct (number), riskMultiplier (number), reason (string).',
+        },
+        { role: 'user', content: prompt },
+      ],
+      temperature: 0.2,
+    }),
+  });
+
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(`Groq ${model} error ${res.status}: ${text}`);
+  }
+
+  const data = await res.json();
+  return data.choices?.[0]?.message?.content ?? '';
+}
 export async function evaluateWithGeminiBrain(params: {
   instId: string;
   tech: TechnicalMetrics;
@@ -351,8 +392,9 @@ export async function evaluateWithGeminiBrain(params: {
     };
   }
 
+  let prompt = '';
   try {
-    const prompt = [
+    prompt = [
       `Pair: ${params.instId} on OKX`,
       `Current Price: ${params.tech.price}`,
       `Regime: ${params.tech.regime} | Trend Bias: ${params.tech.trendBias}`,
@@ -428,6 +470,56 @@ export async function evaluateWithGeminiBrain(params: {
     };
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Gemini AI call failed';
+    const isRateLimit =
+      message.includes('429') ||
+      message.includes('RESOURCE_EXHAUSTED') ||
+      message.toLowerCase().includes('quota');
+
+    if (isRateLimit && process.env.GROQ_API_KEY && prompt) {
+      try {
+        const groqRaw = await callGroqFallback(prompt);
+        const cleaned = groqRaw.replace(/```json|```/g, '').trim();
+        const parsed = JSON.parse(cleaned) as {
+          action?: string;
+          confidence?: number;
+          stopLossPct?: number;
+          takeProfitPct?: number;
+          riskMultiplier?: number;
+          reason?: string;
+        };
+
+        const action: TradeSide =
+          parsed.action === 'BUY' || parsed.action === 'SELL' || parsed.action === 'SKIP'
+            ? parsed.action
+            : 'SKIP';
+
+        const clamp = (v: number, min: number, max: number) =>
+          Math.max(min, Math.min(max, v));
+
+        return {
+          action:
+            action === 'SELL' && !params.hasOpenPosition && !params.allowShorts
+              ? 'SKIP'
+              : action,
+          confidence: Math.round(clamp(Number(parsed.confidence ?? 65), 35, 97)),
+          stopLossPct: Number(
+            clamp(Number(parsed.stopLossPct ?? params.baseSlPct), 0.3, 5).toFixed(2)
+          ),
+          takeProfitPct: Number(
+            clamp(Number(parsed.takeProfitPct ?? params.baseTpPct), 0.6, 12).toFixed(2)
+          ),
+          riskMultiplier: Number(
+            clamp(Number(parsed.riskMultiplier ?? 1), 0.4, 1.3).toFixed(2)
+          ),
+          reason: String(parsed.reason || 'Groq AI fallback decision').slice(0, 140),
+          source: 'Groq AI',
+          agentVotes: quantBaseline.agentVotes,
+        };
+      } catch (groqErr) {
+        console.error('Groq fallback failed:', groqErr);
+      }
+    }
+
     return {
       ...quantBaseline,
       error: message,
