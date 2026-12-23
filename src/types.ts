@@ -2,7 +2,7 @@ export type TradeSide = 'BUY' | 'SELL' | 'SKIP';
 export type PositionSide = 'LONG' | 'SHORT';
 export type ExecutionMode = 'paper' | 'okx-demo' | 'okx-live';
 export type EngineMode = 'hybrid-ai' | 'gemini-only' | 'quant-fast';
-export type DecisionSource = 'Gemini AI' | 'Quant Engine' | 'Risk Guard' | 'Manual';
+export type DecisionSource = 'Gemini AI' | 'Groq AI' | 'Quant Engine' | 'Risk Guard' | 'Manual';
 
 export interface MarketTicker {
   instId: string;
