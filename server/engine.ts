@@ -118,12 +118,12 @@ function shouldBlockEntry(params: {
   ethChangePct: number;
   isMemeOrHighBeta: boolean;
 }): { blocked: boolean; reason: string } {
-  if (params.spreadBps > 10) {
-    return { blocked: true, reason: `Sniper guard: spread ${params.spreadBps.toFixed(1)} bps > 10` };
+  if (params.spreadBps > 12) {
+    return { blocked: true, reason: `Sniper guard: spread ${params.spreadBps.toFixed(1)} bps > 12` };
   }
   if (params.side === 'LONG') {
-    if (params.rsi >= 62) {
-      return { blocked: true, reason: `Sniper guard: LONG RSI ${params.rsi.toFixed(1)} >= 62` };
+    if (params.rsi >= 68) {
+      return { blocked: true, reason: `Sniper guard: LONG RSI ${params.rsi.toFixed(1)} >= 68` };
     }
     const macroRed =
       params.btcChangePct <= DEFAULT_EXIT_GUARD.macroRedThresholdPct &&
@@ -132,10 +132,10 @@ function shouldBlockEntry(params: {
       return { blocked: true, reason: 'Sniper guard: BTC & ETH red - skip high-beta LONG' };
     }
   } else {
-    if (params.rsi <= 38) {
-      return { blocked: true, reason: `Sniper guard: SHORT RSI ${params.rsi.toFixed(1)} <= 38` };
+    if (params.rsi <= 32) {
+      return { blocked: true, reason: `Sniper guard: SHORT RSI ${params.rsi.toFixed(1)} <= 32` };
     }
-    if (params.btcChangePct >= 0.8) {
+    if (params.btcChangePct >= 1.2) {
       return { blocked: true, reason: `Sniper guard: BTC +${params.btcChangePct.toFixed(1)}% - skip SHORT` };
     }
   }
@@ -171,6 +171,7 @@ export class TradingDeskEngine {
   private lastMarketSyncAt = 0;
   private lastScanAt = 0;
   private isScanning = false;
+  private lastCandleFetchByPair: Map<string, number> = new Map();
 
   private okxCreds: OkxCredentials = {
     apiKey: process.env.OKX_API_KEY?.trim() || '',
@@ -370,24 +371,31 @@ export class TradingDeskEngine {
       for (const def of WATCH_PAIRS) {
         const raw = res.data.get(def.instId);
         if (!raw) continue;
-        const candles = this.candlesByPair.get(def.instId) ?? [];
+        let candles = this.candlesByPair.get(def.instId) ?? [];
         if (candles.length > 0) {
           const last = candles[candles.length - 1];
-          const bucket = Math.floor(now / 60_000) * 60_000;
-          if (bucket > last.time) {
-            candles.push({
-              time: bucket,
-              open: last.close,
-              high: Math.max(last.close, raw.last),
-              low: Math.min(last.close, raw.last),
-              close: raw.last,
-              volume: Math.max(50, Math.abs(raw.last - last.close) * 120 + 180),
-            });
-            if (candles.length > 90) candles.shift();
+          const priceJump = Math.abs(raw.last - last.close) / Math.max(raw.last, 1e-9);
+          // Rebase initial synthetic candles to live price so there is never a fake -50% crash spike
+          if (!this.lastCandleFetchByPair.has(def.instId) && priceJump > 0.1) {
+            candles = generateInitialCandles(raw.last, def.volScale, 60);
+            this.candlesByPair.set(def.instId, candles);
           } else {
-            last.close = raw.last;
-            last.high = Math.max(last.high, raw.last);
-            last.low = Math.min(last.low, raw.last);
+            const bucket = Math.floor(now / 60_000) * 60_000;
+            if (bucket > last.time) {
+              candles.push({
+                time: bucket,
+                open: last.close,
+                high: Math.max(last.close, raw.last),
+                low: Math.min(last.close, raw.last),
+                close: raw.last,
+                volume: Math.max(50, Math.abs(raw.last - last.close) * 120 + 180),
+              });
+              if (candles.length > 90) candles.shift();
+            } else {
+              last.close = raw.last;
+              last.high = Math.max(last.high, raw.last);
+              last.low = Math.min(last.low, raw.last);
+            }
           }
         }
         const spreadBps =
@@ -418,6 +426,7 @@ export class TradingDeskEngine {
         const candleRes = await fetchOkxCandles(this.selectedInstId, '1m', 60);
         if (candleRes.ok && candleRes.candles.length >= 20) {
           this.candlesByPair.set(this.selectedInstId, candleRes.candles);
+          this.lastCandleFetchByPair.set(this.selectedInstId, Date.now());
         }
       }
     } else {
@@ -641,6 +650,18 @@ export class TradingDeskEngine {
           ? forcedInstId
           : enabled[this.scanPairIndex++ % enabled.length];
 
+      // Ensure real OKX 1m candles are loaded for each scanned pair (cached 60s)
+      if (this.dataSource === 'okx-live') {
+        const lastFetch = this.lastCandleFetchByPair.get(instId) ?? 0;
+        if (Date.now() - lastFetch >= 60_000) {
+          const candleRes = await fetchOkxCandles(instId, '1m', 60);
+          if (candleRes.ok && candleRes.candles.length >= 20) {
+            this.candlesByPair.set(instId, candleRes.candles);
+            this.lastCandleFetchByPair.set(instId, Date.now());
+          }
+        }
+      }
+
       const ticker = this.tickers.get(instId);
       const candles = this.candlesByPair.get(instId);
       if (!ticker || !candles || candles.length < 15) return;
@@ -652,11 +673,12 @@ export class TradingDeskEngine {
       const wins = this.trades.filter((t) => t.win).length;
       const winRatePct = this.trades.length > 0 ? (wins / this.trades.length) * 100 : 0;
 
+      // 5-minute (300_000 ms) Groq cooldown in hybrid-ai mode (~288 calls/day)
       const shouldUseAi =
         hasGroqApiKey() &&
         (this.risk.engineMode === 'gemini-only' ||
           (this.risk.engineMode === 'hybrid-ai' &&
-            (Boolean(forcedInstId) || Date.now() - this.lastGeminiCallAt >= 30_000)));
+            (Boolean(forcedInstId) || Date.now() - this.lastGeminiCallAt >= 300_000)));
 
       let decision;
       if (shouldUseAi) {
@@ -1127,6 +1149,7 @@ export class TradingDeskEngine {
       void fetchOkxCandles(instId, '1m', 60).then((res) => {
         if (res.ok && res.candles.length >= 20) {
           this.candlesByPair.set(instId, res.candles);
+          this.lastCandleFetchByPair.set(instId, Date.now());
           this.emit();
         }
       });
