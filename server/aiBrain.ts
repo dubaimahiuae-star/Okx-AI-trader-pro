@@ -1,4 +1,3 @@
-import { GoogleGenAI } from '@google/genai';
 import type { AgentNodeState, Candle, DecisionSource, TradeSide } from '../src/types.ts';
 
 export interface TechnicalMetrics {
@@ -29,15 +28,16 @@ export interface AiDecisionResult {
   error?: string;
 }
 
-const aiClient = process.env.GEMINI_API_KEY
-  ? new GoogleGenAI({
-      apiKey: process.env.GEMINI_API_KEY,
-      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-    })
-  : null;
+function getGroqApiKey(): string {
+  return (process.env.GROQ_API_KEY || process.env['okx-api-key'] || '').trim();
+}
+
+export function hasGroqApiKey(): boolean {
+  return getGroqApiKey().length > 0;
+}
 
 export function hasGeminiApiKey(): boolean {
-  return Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim().length > 0);
+  return hasGroqApiKey();
 }
 
 function calcEma(values: number[], period: number): number {
@@ -327,48 +327,90 @@ export function evaluateQuantDecision(params: {
     agentVotes,
   };
 }
+
 const GROQ_MODELS = [
   'openai/gpt-oss-120b',
   'openai/gpt-oss-20b',
-  
 ];
 let groqModelIndex = 0;
 
-async function callGroqFallback(prompt: string): Promise<string> {
-  const apiKey = process.env.GROQ_API_KEY;
+async function callGroqSignalAgent(prompt: string): Promise<string> {
+  const apiKey = getGroqApiKey();
   if (!apiKey) throw new Error('GROQ_API_KEY is not set');
 
-  const model = GROQ_MODELS[groqModelIndex % GROQ_MODELS.length];
-  groqModelIndex += 1;
-
-  const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      model,
-      messages: [
-        {
-          role: 'system',
-          content:
-            'Return ONLY valid JSON with keys: action ("BUY"|"SELL"|"SKIP"), confidence (number), stopLossPct (number), takeProfitPct (number), riskMultiplier (number), reason (string).',
+  let lastErr: Error | null = null;
+  for (let attempt = 0; attempt < GROQ_MODELS.length; attempt++) {
+    const model = GROQ_MODELS[(groqModelIndex + attempt) % GROQ_MODELS.length];
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 12_000);
+      const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          'Content-Type': 'application/json',
         },
-        { role: 'user', content: prompt },
-      ],
-      temperature: 0.2,
-    }),
-  });
+        body: JSON.stringify({
+          model,
+          messages: [
+            {
+              role: 'system',
+              content:
+                'Return ONLY valid JSON with keys: action ("BUY"|"SELL"|"SKIP"), confidence (number 0-100), stopLossPct (number), takeProfitPct (number), riskMultiplier (number), reason (string).',
+            },
+            { role: 'user', content: prompt },
+          ],
+          temperature: 0.2,
+        }),
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
 
-  if (!res.ok) {
-    const text = await res.text();
-    throw new Error(`Groq ${model} error ${res.status}: ${text}`);
+      if (!res.ok) {
+        const text = await res.text();
+        throw new Error(`Groq ${model} error ${res.status}: ${text}`);
+      }
+
+      const data = (await res.json()) as {
+        choices?: Array<{ message?: { content?: string } }>;
+      };
+      const content = data.choices?.[0]?.message?.content?.trim() ?? '';
+      if (!content) {
+        throw new Error(`Groq ${model} returned empty content`);
+      }
+      groqModelIndex = (groqModelIndex + attempt + 1) % GROQ_MODELS.length;
+      return content;
+    } catch (err) {
+      lastErr = err instanceof Error ? err : new Error(String(err));
+    }
   }
 
-  const data = await res.json();
-  return data.choices?.[0]?.message?.content ?? '';
+  throw lastErr ?? new Error('Groq AI call failed');
 }
+
+function parseAiJson(raw: string): {
+  action?: string;
+  confidence?: number;
+  stopLossPct?: number;
+  takeProfitPct?: number;
+  riskMultiplier?: number;
+  reason?: string;
+} {
+  const cleaned = raw.replace(/```json|```/gi, '').trim();
+  const match = cleaned.match(/\{[\s\S]*\}/);
+  if (!match) {
+    throw new Error('Groq returned non-JSON decision payload.');
+  }
+  return JSON.parse(match[0]) as {
+    action?: string;
+    confidence?: number;
+    stopLossPct?: number;
+    takeProfitPct?: number;
+    riskMultiplier?: number;
+    reason?: string;
+  };
+}
+
 export async function evaluateWithGeminiBrain(params: {
   instId: string;
   tech: TechnicalMetrics;
@@ -385,44 +427,32 @@ export async function evaluateWithGeminiBrain(params: {
 }): Promise<AiDecisionResult> {
   const quantBaseline = evaluateQuantDecision(params);
 
-  if (!aiClient || !hasGeminiApiKey()) {
+  if (!hasGroqApiKey()) {
     return {
       ...quantBaseline,
-      error: 'GEMINI_API_KEY is not configured in Settings > Secrets.',
+      error: 'GROQ_API_KEY is not configured in environment.',
     };
   }
 
-  let prompt = '';
+  const prompt = [
+    `Pair: ${params.instId} on OKX`,
+    `Current Price: ${params.tech.price}`,
+    `Regime: ${params.tech.regime} | Trend Bias: ${params.tech.trendBias}`,
+    `RSI(14): ${params.tech.rsi14.toFixed(1)} | EMA9: ${params.tech.ema9.toFixed(5)} | EMA21: ${params.tech.ema21.toFixed(5)} | EMA50: ${params.tech.ema50.toFixed(5)}`,
+    `MACD Hist: ${params.tech.macdHist.toFixed(6)} | ATR%: ${params.tech.atrPct.toFixed(3)}% | BB %B: ${(params.tech.bbPercentB * 100).toFixed(1)}%`,
+    `Volume Ratio: ${params.tech.volumeRatio.toFixed(2)}x | Spread: ${params.spreadBps.toFixed(1)} bps`,
+    `5m Momentum: ${params.tech.momentum5.toFixed(2)}% | 15m Momentum: ${params.tech.momentum15.toFixed(2)}%`,
+    `Account Equity: $${params.equity.toFixed(2)} | Current Drawdown: ${params.drawdownPct.toFixed(2)}% / Cap ${params.maxDrawdownPct}%`,
+    `Win Rate: ${params.winRatePct.toFixed(1)}% | Has Open Position: ${params.hasOpenPosition} | Allow Shorts: ${params.allowShorts}`,
+    `Recent Outcomes: ${params.recentTradesSummary}`,
+    `Default SL%: ${params.baseSlPct}% | Default TP%: ${params.baseTpPct}%`,
+    `Quant Pre-Signal: ${quantBaseline.action} (${quantBaseline.confidence}% conf) - ${quantBaseline.reason}`,
+    `Act as a strict market-structure veto gate. Decide BUY, SELL, or SKIP based on capital preservation, liquidity, and chop avoidance.`,
+  ].join('\n');
+
   try {
-    prompt = [
-      `Pair: ${params.instId} on OKX`,
-      `Current Price: ${params.tech.price}`,
-      `Regime: ${params.tech.regime} | Trend Bias: ${params.tech.trendBias}`,
-      `RSI(14): ${params.tech.rsi14.toFixed(1)} | EMA9: ${params.tech.ema9.toFixed(5)} | EMA21: ${params.tech.ema21.toFixed(5)} | EMA50: ${params.tech.ema50.toFixed(5)}`,
-      `MACD Hist: ${params.tech.macdHist.toFixed(6)} | ATR%: ${params.tech.atrPct.toFixed(3)}% | BB %B: ${(params.tech.bbPercentB * 100).toFixed(1)}%`,
-      `Volume Ratio: ${params.tech.volumeRatio.toFixed(2)}x | Spread: ${params.spreadBps.toFixed(1)} bps`,
-      `5m Momentum: ${params.tech.momentum5.toFixed(2)}% | 15m Momentum: ${params.tech.momentum15.toFixed(2)}%`,
-      `Account Equity: $${params.equity.toFixed(2)} | Current Drawdown: ${params.drawdownPct.toFixed(2)}% / Cap ${params.maxDrawdownPct}%`,
-      `Has Open Position: ${params.hasOpenPosition} | Allow Shorts: ${params.allowShorts}`,
-      `Recent Outcomes: ${params.recentTradesSummary}`,
-      `Default SL%: ${params.baseSlPct}% | Default TP%: ${params.baseTpPct}%`,
-      `Quant Pre-Signal: ${quantBaseline.action} (${quantBaseline.confidence}% conf) - ${quantBaseline.reason}`,
-      `Act as a strict market-structure veto gate. Decide BUY, SELL, or SKIP based on capital preservation, liquidity, and chop avoidance.`,
-    ].join('\n');
-
-    throw new Error('Gemini disabled - using Groq only');
-    if (!raw) {
-      throw new Error('Gemini returned empty decision payload.');
-    }
-
-    const parsed = JSON.parse(raw) as {
-      action?: string;
-      confidence?: number;
-      stopLossPct?: number;
-      takeProfitPct?: number;
-      riskMultiplier?: number;
-      reason?: string;
-    };
+    const groqRaw = await callGroqSignalAgent(prompt);
+    const parsed = parseAiJson(groqRaw);
 
     const action: TradeSide =
       parsed.action === 'BUY' || parsed.action === 'SELL' || parsed.action === 'SKIP'
@@ -430,78 +460,25 @@ export async function evaluateWithGeminiBrain(params: {
         : 'SKIP';
 
     const clamp = (v: number, min: number, max: number) => Math.max(min, Math.min(max, v));
+    const rawConf = Number(parsed.confidence ?? 65);
+    const normalizedConf = Number.isFinite(rawConf) ? (rawConf <= 1 ? rawConf * 100 : rawConf) : 65;
 
     return {
       action: action === 'SELL' && !params.hasOpenPosition && !params.allowShorts ? 'SKIP' : action,
-      confidence: Math.round(clamp(Number(parsed.confidence ?? 65), 35, 97)),
+      confidence: Math.round(clamp(normalizedConf, 35, 97)),
       stopLossPct: Number(clamp(Number(parsed.stopLossPct ?? params.baseSlPct), 0.3, 5).toFixed(2)),
       takeProfitPct: Number(clamp(Number(parsed.takeProfitPct ?? params.baseTpPct), 0.6, 12).toFixed(2)),
       riskMultiplier: Number(clamp(Number(parsed.riskMultiplier ?? 1), 0.4, 1.3).toFixed(2)),
-      reason: String(parsed.reason || 'Gemini AI consensus decision').slice(0, 140),
-      source: 'Gemini AI',
+      reason: String(parsed.reason || 'Groq AI signal decision').slice(0, 140),
+      source: 'Groq AI',
       agentVotes: quantBaseline.agentVotes,
     };
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'Gemini AI call failed';
-    const isRateLimit =
-      message.includes('429') ||
-      message.includes('RESOURCE_EXHAUSTED') ||
-      message.toLowerCase().includes('quota');
-
-    if ((process.env.GROQ_API_KEY || process.env['okx-api-key']) && prompt) {
-      try {
-        const groqRaw = await callGroqFallback(prompt);
-      console.log('Groq AI called:', groqRaw.slice(0, 120));
-      const cleaned = groqRaw.replace(/```json|```/g, '').trim();
-        const parsed = JSON.parse(cleaned) as {
-          action?: string;
-          confidence?: number;
-          stopLossPct?: number;
-          takeProfitPct?: number;
-          riskMultiplier?: number;
-          reason?: string;
-        };
-
-        const action: TradeSide =
-          parsed.action === 'BUY' || parsed.action === 'SELL' || parsed.action === 'SKIP'
-            ? parsed.action
-            : 'SKIP';
-
-        const clamp = (v: number, min: number, max: number) =>
-          Math.max(min, Math.min(max, v));
-
-        return {
-          action:
-            action === 'SELL' && !params.hasOpenPosition && !params.allowShorts
-              ? 'SKIP'
-              : action,
-          confidence: Math.round(clamp((Number(parsed.confidence ?? 0.65) <= 1 ? Number(parsed.confidence ?? 0.65) * 100 : Number(parsed.confidence ?? 65)), 35, 97)),
-          stopLossPct: Number(
-            clamp(Number(parsed.stopLossPct ?? params.baseSlPct), 0.3, 5).toFixed(2)
-          ),
-          takeProfitPct: Number(
-            clamp(Number(parsed.takeProfitPct ?? params.baseTpPct), 0.6, 12).toFixed(2)
-          ),
-          riskMultiplier: Number(
-            clamp(Number(parsed.riskMultiplier ?? 1), 0.4, 1.3).toFixed(2)
-          ),
-          reason: String(parsed.reason || 'Groq AI fallback decision').slice(0, 140),
-          source: 'Groq AI',
-          agentVotes: quantBaseline.agentVotes,
-        };
-      } catch (groqErr) {
-      const gMsg = groqErr instanceof Error ? groqErr.message : String(groqErr);
-      console.error('Groq fallback failed:', gMsg);
-      return {
-        ...quantBaseline,
-        error: `Gemini 429 | Groq failed: ${gMsg}`,
-      };
-      }
-    }
-
-  return {
-    ...quantBaseline,
-    error: message,
-  };
-}
+    const message = err instanceof Error ? err.message : 'Groq AI call failed';
+    console.error('Groq AI error:', message);
+    return {
+      ...quantBaseline,
+      error: message,
+    };
+  }
 }
