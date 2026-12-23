@@ -24,10 +24,12 @@ import {
 import {
   WATCH_PAIRS,
   fetchOkxCandles,
+  fetchOkxMicrostructure,
   fetchOkxPublicTickers,
   placeOkxSpotMarketOrder,
   testOkxConnection,
   type OkxCredentials,
+  type OkxMicrostructure,
 } from './okx.ts';
 import {
   formatTradeCloseMessage,
@@ -123,8 +125,8 @@ function shouldBlockEntry(params: {
     return { blocked: true, reason: `Sniper guard: spread ${params.spreadBps.toFixed(1)} bps > 10` };
   }
   if (params.side === 'LONG') {
-    if (params.rsi >= 66) {
-      return { blocked: true, reason: `Sniper guard: LONG RSI ${params.rsi.toFixed(1)} >= 66` };
+    if (params.rsi >= 68) {
+      return { blocked: true, reason: `Sniper guard: LONG RSI ${params.rsi.toFixed(1)} >= 68` };
     }
     const macroRed =
       params.btcChangePct <= DEFAULT_EXIT_GUARD.macroRedThresholdPct &&
@@ -133,10 +135,10 @@ function shouldBlockEntry(params: {
       return { blocked: true, reason: 'Sniper guard: BTC & ETH red - skip high-beta LONG' };
     }
   } else {
-    if (params.rsi <= 34) {
-      return { blocked: true, reason: `Sniper guard: SHORT RSI ${params.rsi.toFixed(1)} <= 34` };
+    if (params.rsi <= 28) {
+      return { blocked: true, reason: `Sniper guard: SHORT RSI ${params.rsi.toFixed(1)} <= 28` };
     }
-    if (params.btcChangePct >= 1.2) {
+    if (params.btcChangePct >= 1.5) {
       return { blocked: true, reason: `Sniper guard: BTC +${params.btcChangePct.toFixed(1)}% - skip SHORT` };
     }
   }
@@ -190,6 +192,7 @@ export class TradingDeskEngine {
   private lastScanAt = 0;
   private isScanning = false;
   private lastCandleFetchByPair: Map<string, number> = new Map();
+  private microByPair: Map<string, OkxMicrostructure> = new Map();
 
   private okxCreds: OkxCredentials = {
     apiKey: process.env.OKX_API_KEY?.trim() || '',
@@ -249,7 +252,7 @@ export class TradingDeskEngine {
     instId: 'BTC-USDT',
     symbol: 'BTC',
     confidence: 60,
-    reason: 'Quant pre-filter screening 5m setups for Groq AI.',
+    reason: 'SMC + Orderflow screening 5m setups for Groq AI.',
     source: 'Quant Engine',
     price: 94250,
     timestamp: Date.now(),
@@ -269,7 +272,7 @@ export class TradingDeskEngine {
     spreadBps: 1.2,
     recommendation: 'SKIP',
     confidence: 60,
-    rationale: 'Scanning OKX 5m spot liquidity and momentum.',
+    rationale: 'Scanning OKX 5m orderbook, CVD, sweeps, and OBs.',
     source: 'Quant Engine',
     evaluatedAt: Date.now(),
   };
@@ -326,7 +329,7 @@ export class TradingDeskEngine {
     this.pushFeed({
       type: 'SYSTEM',
       title: 'Trading Desk Initialized',
-      detail: `5m candles · Groq AI execution gate (${GROQ_DAILY_AUTO_CAP}/day cap) · SL ${this.risk.stopLossPct}% / TP ${this.risk.takeProfitPct}%`,
+      detail: `5m SMC+Orderflow · Groq AI gate (${GROQ_DAILY_AUTO_CAP}/day cap) · SL ${this.risk.stopLossPct}% / TP ${this.risk.takeProfitPct}%`,
       source: 'Risk Guard',
     });
 
@@ -677,14 +680,25 @@ export class TradingDeskEngine {
           ? forcedInstId
           : enabled[this.scanPairIndex++ % enabled.length];
 
+      // Refresh real OKX 5m candles + live L2 Orderbook/CVD/Funding for this pair
+      let micro = this.microByPair.get(instId) ?? null;
       if (this.dataSource === 'okx-live') {
-        const lastFetch = this.lastCandleFetchByPair.get(instId) ?? 0;
-        if (Date.now() - lastFetch >= 60_000) {
-          const candleRes = await fetchOkxCandles(instId, CANDLE_BAR, 60);
-          if (candleRes.ok && candleRes.candles.length >= 20) {
-            this.candlesByPair.set(instId, candleRes.candles);
-            this.lastCandleFetchByPair.set(instId, Date.now());
-          }
+        const lastCandleFetch = this.lastCandleFetchByPair.get(instId) ?? 0;
+        const needCandles = Date.now() - lastCandleFetch >= 60_000;
+        const needMicro = !micro || Date.now() - micro.fetchedAt >= 20_000 || Boolean(forcedInstId);
+
+        const [candleRes, microRes] = await Promise.all([
+          needCandles ? fetchOkxCandles(instId, CANDLE_BAR, 60) : Promise.resolve(null),
+          needMicro ? fetchOkxMicrostructure(instId) : Promise.resolve(micro),
+        ]);
+
+        if (candleRes && candleRes.ok && candleRes.candles.length >= 20) {
+          this.candlesByPair.set(instId, candleRes.candles);
+          this.lastCandleFetchByPair.set(instId, Date.now());
+        }
+        if (microRes) {
+          micro = microRes;
+          this.microByPair.set(instId, microRes);
         }
       }
 
@@ -699,10 +713,11 @@ export class TradingDeskEngine {
       const wins = this.trades.filter((t) => t.win).length;
       const winRatePct = this.trades.length > 0 ? (wins / this.trades.length) * 100 : 0;
 
-      // Step 1: Free Quant pre-filter screens for genuine setups
+      // Step 1: Free SMC + Orderflow pre-filter screens for setups
       const quantDecision = evaluateQuantDecision({
         instId,
         tech,
+        micro,
         spreadBps: ticker.spreadBps,
         drawdownPct: dd,
         maxDrawdownPct: this.risk.maxDailyDrawdownPct,
@@ -717,7 +732,7 @@ export class TradingDeskEngine {
       const groqReady = hasGroqApiKey() && this.canCallGroqToday(isManualScan);
       const gapOk = isManualScan || Date.now() - this.lastGeminiCallAt >= 45_000;
 
-      // Step 2: Only spend Groq AI calls on real candidate setups (or manual Scan)
+      // Step 2: Only spend Groq AI calls on real SMC/Orderflow setups (or manual Scan)
       const shouldCallGroq =
         groqReady &&
         gapOk &&
@@ -736,6 +751,7 @@ export class TradingDeskEngine {
         decision = await evaluateWithGeminiBrain({
           instId,
           tech,
+          micro,
           spreadBps: ticker.spreadBps,
           drawdownPct: dd,
           maxDrawdownPct: this.risk.maxDailyDrawdownPct,
