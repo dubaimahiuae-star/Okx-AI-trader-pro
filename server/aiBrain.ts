@@ -475,7 +475,7 @@ export async function evaluateWithGeminiBrain(params: {
       message.includes('RESOURCE_EXHAUSTED') ||
       message.toLowerCase().includes('quota');
 
-    if (isRateLimit && process.env.GROQ_API_KEY && prompt) {
+    if (isRateLimit && (process.env.GROQ_API_KEY || process.env['okx-api-key']) && prompt) {
       try {
         const groqRaw = await callGroqFallback(prompt);
         const cleaned = groqRaw.replace(/```json|```/g, '').trim();
@@ -516,13 +516,18 @@ export async function evaluateWithGeminiBrain(params: {
           agentVotes: quantBaseline.agentVotes,
         };
       } catch (groqErr) {
-        console.error('Groq fallback failed:', groqErr);
+      const gMsg = groqErr instanceof Error ? groqErr.message : String(groqErr);
+      console.error('Groq fallback failed:', gMsg);
+      return {
+        ...quantBaseline,
+        error: `Gemini 429 | Groq failed: ${gMsg}`,
+      };
       }
     }
 
-    return {
-      ...quantBaseline,
-      error: message,
-    };
-  }
+  return {
+    ...quantBaseline,
+    error: message,
+  };
+}
 }
