@@ -39,6 +39,8 @@ import {
 
 const CANDLE_BAR = '5m';
 const CANDLE_MS = 300_000;
+const GROQ_DAILY_AUTO_CAP = 280;
+const GROQ_DAILY_HARD_CAP = 295;
 
 function uid(prefix: string): string {
   return `${prefix}_${crypto.randomBytes(4).toString('hex')}`;
@@ -73,17 +75,13 @@ interface ExitGuardConfig {
   minTrailArmPct: number;
   trailLockFraction: number;
   roundTripFeeBufferPct: number;
-  maxOverboughtRsi: number;
-  maxSpreadBps: number;
   macroRedThresholdPct: number;
 }
 
 const DEFAULT_EXIT_GUARD: ExitGuardConfig = {
-  minTrailArmPct: 0.45,
+  minTrailArmPct: 0.65,
   trailLockFraction: 0.55,
   roundTripFeeBufferPct: 0.14,
-  maxOverboughtRsi: 68,
-  maxSpreadBps: 12,
   macroRedThresholdPct: -1.5,
 };
 
@@ -121,12 +119,12 @@ function shouldBlockEntry(params: {
   ethChangePct: number;
   isMemeOrHighBeta: boolean;
 }): { blocked: boolean; reason: string } {
-  if (params.spreadBps > 12) {
-    return { blocked: true, reason: `Sniper guard: spread ${params.spreadBps.toFixed(1)} bps > 12` };
+  if (params.spreadBps > 10) {
+    return { blocked: true, reason: `Sniper guard: spread ${params.spreadBps.toFixed(1)} bps > 10` };
   }
   if (params.side === 'LONG') {
-    if (params.rsi >= 68) {
-      return { blocked: true, reason: `Sniper guard: LONG RSI ${params.rsi.toFixed(1)} >= 68` };
+    if (params.rsi >= 66) {
+      return { blocked: true, reason: `Sniper guard: LONG RSI ${params.rsi.toFixed(1)} >= 66` };
     }
     const macroRed =
       params.btcChangePct <= DEFAULT_EXIT_GUARD.macroRedThresholdPct &&
@@ -135,8 +133,8 @@ function shouldBlockEntry(params: {
       return { blocked: true, reason: 'Sniper guard: BTC & ETH red - skip high-beta LONG' };
     }
   } else {
-    if (params.rsi <= 32) {
-      return { blocked: true, reason: `Sniper guard: SHORT RSI ${params.rsi.toFixed(1)} <= 32` };
+    if (params.rsi <= 34) {
+      return { blocked: true, reason: `Sniper guard: SHORT RSI ${params.rsi.toFixed(1)} <= 34` };
     }
     if (params.btcChangePct >= 1.2) {
       return { blocked: true, reason: `Sniper guard: BTC +${params.btcChangePct.toFixed(1)}% - skip SHORT` };
@@ -186,6 +184,8 @@ export class TradingDeskEngine {
   private circuitBreakerActive = false;
   private tradeTimestamps: number[] = [];
   private lastGeminiCallAt = 0;
+  private groqCallsDay = new Date().toISOString().slice(0, 10);
+  private groqCallsToday = 0;
   private lastMarketSyncAt = 0;
   private lastScanAt = 0;
   private isScanning = false;
@@ -218,18 +218,18 @@ export class TradingDeskEngine {
     startingCapital: 120,
     tradesPerMinute: 3,
     scanIntervalSec: 8,
-    maxOpenPositions: 3,
-    riskPerTradePct: 2.0,
-    maxPositionPct: 38,
+    maxOpenPositions: 2,
+    riskPerTradePct: 1.5,
+    maxPositionPct: 35,
     leverage: 3,
-    stopLossPct: 0.9,
-    takeProfitPct: 1.9,
+    stopLossPct: 1.25,
+    takeProfitPct: 2.5,
     trailingStopEnabled: true,
-    trailingStopPct: 0.55,
+    trailingStopPct: 0.65,
     maxDailyDrawdownPct: 6.5,
-    minConfidence: 66,
-    cooldownLosses: 3,
-    cooldownSec: 45,
+    minConfidence: 70,
+    cooldownLosses: 2,
+    cooldownSec: 120,
     engineMode: 'hybrid-ai',
     executionMode: 'paper',
     allowShorts: true,
@@ -248,8 +248,8 @@ export class TradingDeskEngine {
     action: 'SKIP',
     instId: 'BTC-USDT',
     symbol: 'BTC',
-    confidence: 62,
-    reason: 'Calibrating 16 specialist agents on OKX orderflow.',
+    confidence: 60,
+    reason: 'Quant pre-filter screening 5m setups for Groq AI.',
     source: 'Quant Engine',
     price: 94250,
     timestamp: Date.now(),
@@ -268,8 +268,8 @@ export class TradingDeskEngine {
     volumeRatio: 1.0,
     spreadBps: 1.2,
     recommendation: 'SKIP',
-    confidence: 62,
-    rationale: 'Scanning OKX spot liquidity and momentum.',
+    confidence: 60,
+    rationale: 'Scanning OKX 5m spot liquidity and momentum.',
     source: 'Quant Engine',
     evaluatedAt: Date.now(),
   };
@@ -326,7 +326,7 @@ export class TradingDeskEngine {
     this.pushFeed({
       type: 'SYSTEM',
       title: 'Trading Desk Initialized',
-      detail: `5m candles · 16 AI agents · ${this.risk.tradesPerMinute} trades/min cap · Risk ${this.risk.riskPerTradePct}%/trade`,
+      detail: `5m candles · Groq AI execution gate (${GROQ_DAILY_AUTO_CAP}/day cap) · SL ${this.risk.stopLossPct}% / TP ${this.risk.takeProfitPct}%`,
       source: 'Risk Guard',
     });
 
@@ -375,6 +375,16 @@ export class TradingDeskEngine {
     if (this.feed.length > 140) {
       this.feed.length = 140;
     }
+  }
+
+  private canCallGroqToday(isManual: boolean): boolean {
+    const today = new Date().toISOString().slice(0, 10);
+    if (today !== this.groqCallsDay) {
+      this.groqCallsDay = today;
+      this.groqCallsToday = 0;
+    }
+    const cap = isManual ? GROQ_DAILY_HARD_CAP : GROQ_DAILY_AUTO_CAP;
+    return this.groqCallsToday < cap;
   }
 
   private async syncLiveMarketData(includeCandles = false): Promise<void> {
@@ -667,7 +677,6 @@ export class TradingDeskEngine {
           ? forcedInstId
           : enabled[this.scanPairIndex++ % enabled.length];
 
-      // Ensure real OKX 5m candles are loaded for each scanned pair (refreshed every 60s)
       if (this.dataSource === 'okx-live') {
         const lastFetch = this.lastCandleFetchByPair.get(instId) ?? 0;
         if (Date.now() - lastFetch >= 60_000) {
@@ -690,20 +699,40 @@ export class TradingDeskEngine {
       const wins = this.trades.filter((t) => t.win).length;
       const winRatePct = this.trades.length > 0 ? (wins / this.trades.length) * 100 : 0;
 
-      // 5-minute (300_000 ms) Groq cooldown in hybrid-ai mode (~288 calls/day)
-      const shouldUseAi =
-        hasGroqApiKey() &&
-        (this.risk.engineMode === 'gemini-only' ||
-          (this.risk.engineMode === 'hybrid-ai' &&
-            (Boolean(forcedInstId) || Date.now() - this.lastGeminiCallAt >= 300_000)));
+      // Step 1: Free Quant pre-filter screens for genuine setups
+      const quantDecision = evaluateQuantDecision({
+        instId,
+        tech,
+        spreadBps: ticker.spreadBps,
+        drawdownPct: dd,
+        maxDrawdownPct: this.risk.maxDailyDrawdownPct,
+        hasOpenPosition: Boolean(openPos),
+        allowShorts: this.risk.allowShorts,
+        baseSlPct: this.risk.stopLossPct,
+        baseTpPct: this.risk.takeProfitPct,
+      });
 
-      let decision;
-      if (shouldUseAi) {
+      const isManualScan = Boolean(forcedInstId);
+      const hasCandidate = quantDecision.action === 'BUY' || quantDecision.action === 'SELL';
+      const groqReady = hasGroqApiKey() && this.canCallGroqToday(isManualScan);
+      const gapOk = isManualScan || Date.now() - this.lastGeminiCallAt >= 45_000;
+
+      // Step 2: Only spend Groq AI calls on real candidate setups (or manual Scan)
+      const shouldCallGroq =
+        groqReady &&
+        gapOk &&
+        (this.risk.engineMode === 'gemini-only' ||
+          (this.risk.engineMode === 'hybrid-ai' && (isManualScan || hasCandidate || Boolean(openPos))));
+
+      let decision = quantDecision;
+      if (shouldCallGroq) {
         this.lastGeminiCallAt = Date.now();
+        this.groqCallsToday += 1;
         const recent = this.trades
           .slice(0, 5)
           .map((t) => `${t.symbol} ${t.side} ${t.pnlUsd >= 0 ? '+' : ''}${t.pnlUsd.toFixed(2)}`)
           .join(', ');
+
         decision = await evaluateWithGeminiBrain({
           instId,
           tech,
@@ -718,6 +747,7 @@ export class TradingDeskEngine {
           baseSlPct: this.risk.stopLossPct,
           baseTpPct: this.risk.takeProfitPct,
         });
+
         if (decision.error) {
           this.geminiLastError = decision.error;
           this.pushFeed({
@@ -725,24 +755,12 @@ export class TradingDeskEngine {
             instId,
             symbol: ticker.symbol,
             title: 'Groq AI Error',
-            detail: `${decision.error} — Quant Engine fallback applied.`,
+            detail: `${decision.error} — Quant fallback applied.`,
             source: 'Quant Engine',
           });
         } else {
           this.geminiLastError = null;
         }
-      } else {
-        decision = evaluateQuantDecision({
-          instId,
-          tech,
-          spreadBps: ticker.spreadBps,
-          drawdownPct: dd,
-          maxDrawdownPct: this.risk.maxDailyDrawdownPct,
-          hasOpenPosition: Boolean(openPos),
-          allowShorts: this.risk.allowShorts,
-          baseSlPct: this.risk.stopLossPct,
-          baseTpPct: this.risk.takeProfitPct,
-        });
       }
 
       const now = Date.now();
@@ -797,12 +815,18 @@ export class TradingDeskEngine {
         symbol: ticker.symbol,
         price: ticker.price,
         title: `${decision.action} ${ticker.symbol} (${decision.confidence}%)`,
-        detail: `RSI ${tech.rsi14.toFixed(0)} · ${tech.regime} · ${decision.reason}`,
+        detail: `${decision.source} · RSI ${tech.rsi14.toFixed(0)} · ${decision.reason}`,
         source: decision.source,
         confidence: decision.confidence,
       });
 
       if (!this.running || this.circuitBreakerActive) return;
+
+      // Require Groq AI approval to open/exit in hybrid-ai / gemini-only when Groq key is set
+      const requireGroqApproval = hasGroqApiKey() && this.risk.engineMode !== 'quant-fast';
+      if (requireGroqApproval && decision.source !== 'Groq AI') {
+        return;
+      }
 
       if (openPos) {
         const oppositeSignal =
