@@ -87,19 +87,28 @@ export default function App() {
   };
 
   const handleScanNow = async (instId?: string) => {
-    if (scanning) return;
-    setScanning(true);
-    try {
-      const res = await fetch('https://okx-ai-trader-pro.onrender.com/api/bot/scan', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(instId ? { instId } : {}),
-      });
-      if (!res.ok) showToast(false, 'AI evaluation request failed.');
-    } finally {
-      setScanning(false);
+  if (scanning) return;
+  setScanning(true);
+  try {
+    const res = await fetch('https://okx-ai-trader-pro.onrender.com/api/bot/scan', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(instId ? { instId } : {}),
+    });
+    const json = (await res.json().catch(() => null)) as
+      | { ok?: boolean; error?: string; message?: string }
+      | null;
+    if (!res.ok || json?.ok === false) {
+      showToast(false, json?.error || `AI evaluation failed (${res.status}).`);
+      return;
     }
-  };
+    showToast(true, json?.message || `Scan completed for ${instId || 'active pair'}.`);
+  } catch (err) {
+    showToast(false, err instanceof Error ? err.message : 'Network error during scan.');
+  } finally {
+    setScanning(false);
+  }
+};
 
   const handleSelectPair = async (instId: string) => {
     await fetch('https://okx-ai-trader-pro.onrender.com/api/pair/select', {
