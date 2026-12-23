@@ -46,7 +46,7 @@ export function CandleChart({ candles, position, trades, instId, currentPrice }:
     const w = size.width;
     const h = size.height;
     const padLeft = 10;
-    const padRight = 76;
+    const padRight = 78;
     const padTop = 18;
     const padBottom = 26;
     const chartW = w - padLeft - padRight;
@@ -56,7 +56,6 @@ export function CandleChart({ candles, position, trades, instId, currentPrice }:
 
     ctx.clearRect(0, 0, w, h);
 
-    // Price domain (include active position TP/SL if close)
     let minP = Math.min(...candles.map((c) => c.low));
     let maxP = Math.max(...candles.map((c) => c.high));
     if (position) {
@@ -73,18 +72,17 @@ export function CandleChart({ candles, position, trades, instId, currentPrice }:
     const stepX = chartW / candles.length;
     const bodyW = Math.max(2.5, Math.min(10, stepX * 0.62));
 
-    // Horizontal dotted price grid
-    ctx.strokeStyle = '#E8EFEA';
+    ctx.strokeStyle = 'rgba(34, 211, 238, 0.09)';
     ctx.lineWidth = 1;
     ctx.font = '10px "JetBrains Mono", monospace';
-    ctx.fillStyle = '#73857E';
+    ctx.fillStyle = '#64748B';
     ctx.textAlign = 'left';
     const gridLines = 5;
     for (let i = 0; i <= gridLines; i++) {
       const p = maxP - (range * i) / gridLines;
       const y = Math.round(yFor(p)) + 0.5;
       ctx.beginPath();
-      ctx.setLineDash([2, 3]);
+      ctx.setLineDash([2, 4]);
       ctx.moveTo(padLeft, y);
       ctx.lineTo(w - padRight, y);
       ctx.stroke();
@@ -92,22 +90,19 @@ export function CandleChart({ candles, position, trades, instId, currentPrice }:
       ctx.fillText(formatPrice(p), w - padRight + 6, y + 3);
     }
 
-    // Volume histogram at bottom
     candles.forEach((c, i) => {
       const x = padLeft + i * stepX + stepX / 2;
       const vh = (c.volume / maxVol) * volH;
       const isUp = c.close >= c.open;
-      ctx.fillStyle = isUp ? 'rgba(14, 169, 107, 0.22)' : 'rgba(225, 29, 72, 0.20)';
+      ctx.fillStyle = isUp ? 'rgba(16, 185, 129, 0.28)' : 'rgba(244, 63, 94, 0.26)';
       ctx.fillRect(x - bodyW / 2, padTop + chartH - vh, bodyW, vh);
     });
 
-    // Candlesticks
     candles.forEach((c, i) => {
       const x = padLeft + i * stepX + stepX / 2;
       const isUp = c.close >= c.open;
-      const color = isUp ? '#0EA96B' : '#E11D48';
+      const color = isUp ? '#10B981' : '#F43F5E';
 
-      // Wick
       ctx.strokeStyle = color;
       ctx.lineWidth = 1.25;
       ctx.beginPath();
@@ -115,7 +110,6 @@ export function CandleChart({ candles, position, trades, instId, currentPrice }:
       ctx.lineTo(x, yFor(c.low));
       ctx.stroke();
 
-      // Body
       const topY = yFor(Math.max(c.open, c.close));
       const botY = yFor(Math.min(c.open, c.close));
       const bh = Math.max(1.5, botY - topY);
@@ -123,23 +117,21 @@ export function CandleChart({ candles, position, trades, instId, currentPrice }:
       ctx.fillRect(x - bodyW / 2, topY, bodyW, bh);
     });
 
-    // Draw closed trade markers (entry/exit dots matching video's trade markers)
     const pairTrades = trades.filter((t) => t.instId === instId).slice(0, 12);
     pairTrades.forEach((tr) => {
       const idx = candles.findIndex((c) => Math.abs(c.time - tr.closedAt) < 90_000);
       if (idx === -1) return;
       const x = padLeft + idx * stepX + stepX / 2;
       const y = yFor(tr.exitPrice);
-      ctx.fillStyle = tr.win ? '#0EA96B' : '#E11D48';
+      ctx.fillStyle = tr.win ? '#10B981' : '#F43F5E';
       ctx.beginPath();
-      ctx.arc(x, y, 4.2, 0, Math.PI * 2);
+      ctx.arc(x, y, 4.4, 0, Math.PI * 2);
       ctx.fill();
-      ctx.strokeStyle = '#FFFFFF';
-      ctx.lineWidth = 1.4;
+      ctx.strokeStyle = '#05070B';
+      ctx.lineWidth = 1.5;
       ctx.stroke();
     });
 
-    // Active position Entry, TP, and SL horizontal lines
     if (position) {
       const drawLevel = (price: number, color: string, label: string, dashed = true) => {
         const y = Math.round(yFor(price)) + 0.5;
@@ -155,23 +147,22 @@ export function CandleChart({ candles, position, trades, instId, currentPrice }:
 
         ctx.fillStyle = color;
         ctx.fillRect(padLeft + 4, y - 9, 44, 14);
-        ctx.fillStyle = '#FFFFFF';
+        ctx.fillStyle = '#05070B';
         ctx.font = 'bold 9px "JetBrains Mono", monospace';
         ctx.fillText(label, padLeft + 8, y + 1);
       };
 
-      drawLevel(position.takeProfitPrice, '#0EA96B', 'TP');
-      drawLevel(position.stopLossPrice, '#E11D48', 'SL');
+      drawLevel(position.takeProfitPrice, '#10B981', 'TP');
+      drawLevel(position.stopLossPrice, '#F43F5E', 'SL');
       drawLevel(position.entryPrice, '#F59E0B', 'ENTRY', false);
     }
 
-    // Current live price line + right axis pill badge
     const liveY = Math.round(yFor(currentPrice)) + 0.5;
     const isBull = candles.length > 1 ? currentPrice >= candles[0].open : true;
-    const liveColor = isBull ? '#0C1210' : '#E11D48';
+    const liveColor = isBull ? '#22D3EE' : '#F43F5E';
     ctx.strokeStyle = liveColor;
     ctx.lineWidth = 1;
-    ctx.setLineDash([2, 2]);
+    ctx.setLineDash([2, 3]);
     ctx.beginPath();
     ctx.moveTo(padLeft, liveY);
     ctx.lineTo(w - padRight, liveY);
@@ -180,12 +171,11 @@ export function CandleChart({ candles, position, trades, instId, currentPrice }:
 
     ctx.fillStyle = liveColor;
     ctx.fillRect(w - padRight + 2, liveY - 9, padRight - 6, 18);
-    ctx.fillStyle = '#FFFFFF';
+    ctx.fillStyle = '#05070B';
     ctx.font = 'bold 10px "JetBrains Mono", monospace';
     ctx.fillText(formatPrice(currentPrice), w - padRight + 6, liveY + 3.5);
 
-    // X-axis time labels
-    ctx.fillStyle = '#73857E';
+    ctx.fillStyle = '#64748B';
     ctx.font = '10px "JetBrains Mono", monospace';
     ctx.textAlign = 'center';
     const labelStep = Math.max(1, Math.floor(candles.length / 6));
@@ -194,10 +184,9 @@ export function CandleChart({ candles, position, trades, instId, currentPrice }:
       ctx.fillText(formatShortTime(candles[i].time), x, h - 8);
     }
 
-    // Hover crosshair
     if (hoverIdx !== null && candles[hoverIdx]) {
       const x = padLeft + hoverIdx * stepX + stepX / 2;
-      ctx.strokeStyle = '#94A3B8';
+      ctx.strokeStyle = 'rgba(34, 211, 238, 0.45)';
       ctx.lineWidth = 1;
       ctx.setLineDash([2, 2]);
       ctx.beginPath();
@@ -212,28 +201,27 @@ export function CandleChart({ candles, position, trades, instId, currentPrice }:
 
   return (
     <div className="relative flex flex-col w-full h-full">
-      {/* Subtle OHLC readout row */}
       {hoveredCandle && (
-        <div className="flex flex-wrap items-center gap-3 px-4 pb-1 font-mono text-[11px] tabular-nums text-[#5F7069]">
-          <span>{formatShortTime(hoveredCandle.time)}</span>
+        <div className="flex flex-wrap items-center gap-3 px-4 pb-1 font-mono text-[11px] tabular-nums text-[#7C8EA6]">
+          <span className="text-[#22D3EE]">{formatShortTime(hoveredCandle.time)}</span>
           <span>
-            O <strong className="text-[#0C1210]">{formatPrice(hoveredCandle.open)}</strong>
+            O <strong className="text-[#E6EDF5]">{formatPrice(hoveredCandle.open)}</strong>
           </span>
           <span>
-            H <strong className="text-[#0EA96B]">{formatPrice(hoveredCandle.high)}</strong>
+            H <strong className="text-[#10B981]">{formatPrice(hoveredCandle.high)}</strong>
           </span>
           <span>
-            L <strong className="text-[#E11D48]">{formatPrice(hoveredCandle.low)}</strong>
+            L <strong className="text-[#F43F5E]">{formatPrice(hoveredCandle.low)}</strong>
           </span>
           <span>
             C{' '}
             <strong
-              className={hoveredCandle.close >= hoveredCandle.open ? 'text-[#0EA96B]' : 'text-[#E11D48]'}
+              className={hoveredCandle.close >= hoveredCandle.open ? 'text-[#10B981]' : 'text-[#F43F5E]'}
             >
               {formatPrice(hoveredCandle.close)}
             </strong>
           </span>
-          <span className="ml-auto text-[#7A8A83]">Vol {hoveredCandle.volume.toFixed(0)}</span>
+          <span className="ml-auto text-[#64748B]">VOL {hoveredCandle.volume.toFixed(0)}</span>
         </div>
       )}
 
