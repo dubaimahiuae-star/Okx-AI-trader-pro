@@ -74,8 +74,24 @@ app.post('/api/bot/scan', async (req: Request, res: Response) => {
   const { instId } = (req.body ?? {}) as { instId?: unknown };
   const target = typeof instId === 'string' && instId.trim() ? instId.trim() : undefined;
   try {
-    const result = await engine.runAsScanCycle(target);
-    const state = engine.getState();
+    const engineAny = engine as unknown as Record<string, unknown>;
+    const scanFn =
+      typeof engineAny.runScanCycle === 'function'
+        ? (engineAny.runScanCycle as (pair?: string) => Promise<unknown> | unknown)
+        : null;
+
+    if (!scanFn) {
+      res.status(500).json({ ok: false, error: 'runScanCycle not found on engine' });
+      return;
+    }
+
+    await scanFn.call(engine, target);
+    res.json({ ok: true, state: engine.getState() });
+  } catch (err) {
+    const error = err instanceof Error ? err.message : String(err);
+    res.status(500).json({ ok: false, error });
+  }
+});
     const latestFeed = Array.isArray((state as { feed?: Array<{ title?: string; detail?: string }> }).feed)
       ? (state as { feed: Array<{ title?: string; detail?: string }> }).feed[0]
       : undefined;
