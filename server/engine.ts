@@ -685,12 +685,7 @@ const dd = this.getCurrentDrawdownPct();
         baseTpPct: this.risk.takeProfitPct,
       });
     }
-```[cite: 26]
 
-### What to do next
-1. **Check `shouldUseGemini` (lines 637–641)**—if you removed Gemini, `hasGeminiApiKey()` or `engineMode` is probably making `shouldUseGemini` false so it drops into the `else` math fallback[cite: 26].
-2. If you want **every scan** to use your Groq/AI path instead of falling back to `evaluateQuantDecision`, ask Google AI Studio: *"In `server/engine.ts` around lines 637–686, update `shouldUseGemini` / the `else` branch so scans use Groq AI instead of falling back to `evaluateQuantDecision`, and show the real `decision.source` in the feed."*[cite: 1, 26]
-    }
   } finally {
     this.isScanning = false;
     this.emit();
