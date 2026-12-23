@@ -72,7 +72,6 @@ export function computeTechnicals(candles: Candle[]): TechnicalMetrics {
   const ema50 = calcEma(closes, Math.min(50, closes.length));
   const rsi14 = calcRsi(closes, 14);
 
-  // MACD approximation (EMA12 - EMA26 vs signal)
   const macdSeries: number[] = [];
   for (let i = Math.max(0, closes.length - 15); i < closes.length; i++) {
     const slice = closes.slice(0, i + 1);
@@ -82,7 +81,6 @@ export function computeTechnicals(candles: Candle[]): TechnicalMetrics {
   const macdSig = calcEma(macdSeries, 9);
   const macdHist = macdVal - macdSig;
 
-  // ATR %
   const recent = candles.slice(-15);
   let trSum = 0;
   for (let i = 1; i < recent.length; i++) {
@@ -98,14 +96,12 @@ export function computeTechnicals(candles: Candle[]): TechnicalMetrics {
   const atr = recent.length > 1 ? trSum / (recent.length - 1) : price * 0.004;
   const atrPct = Math.max(0.05, (atr / price) * 100);
 
-  // Volume ratio
   const vols = candles.slice(-21).map((c) => c.volume);
   const lastVol = vols[vols.length - 1] ?? 1;
   const avgVol =
     vols.length > 1 ? vols.slice(0, -1).reduce((a, b) => a + b, 0) / (vols.length - 1) : 1;
   const volumeRatio = avgVol > 0 ? Math.min(5, lastVol / avgVol) : 1;
 
-  // Bollinger %B (20)
   const bbCloses = closes.slice(-20);
   const mean = bbCloses.reduce((a, b) => a + b, 0) / (bbCloses.length || 1);
   const variance =
@@ -121,14 +117,14 @@ export function computeTechnicals(candles: Candle[]): TechnicalMetrics {
   const momentum15 = ((price - p15) / p15) * 100;
 
   let trendBias: 'bullish' | 'bearish' | 'neutral' = 'neutral';
-  if (ema9 > ema21 && macdHist >= 0) trendBias = 'bullish';
-  else if (ema9 < ema21 && macdHist <= 0) trendBias = 'bearish';
+  if (ema9 > ema21 && price > ema50 && macdHist >= 0) trendBias = 'bullish';
+  else if (ema9 < ema21 && price < ema50 && macdHist <= 0) trendBias = 'bearish';
 
   let regime = 'Consolidating';
-  if (atrPct > 0.85) regime = 'High Volatility';
-  else if (trendBias === 'bullish' && volumeRatio >= 1.2) regime = 'Bullish Impulse';
-  else if (trendBias === 'bearish' && volumeRatio >= 1.2) regime = 'Bearish Impulse';
-  else if (rsi14 < 34) regime = 'Oversold Bounce Zone';
+  if (atrPct > 1.2) regime = 'High Volatility';
+  else if (trendBias === 'bullish' && volumeRatio >= 1.15) regime = 'Bullish Impulse';
+  else if (trendBias === 'bearish' && volumeRatio >= 1.15) regime = 'Bearish Impulse';
+  else if (rsi14 < 34) regime = 'Oversold Zone';
   else if (rsi14 > 66) regime = 'Overbought Exhaustion';
   else if (trendBias === 'bullish') regime = 'Trend Up';
   else if (trendBias === 'bearish') regime = 'Trend Down';
@@ -181,39 +177,46 @@ export function evaluateQuantDecision(params: {
   baseTpPct: number;
 }): AiDecisionResult {
   const { tech, spreadBps, drawdownPct, maxDrawdownPct, allowShorts, baseSlPct, baseTpPct } = params;
-  const now = Date.now();
 
   const clamp = (v: number, min: number, max: number) => Math.max(min, Math.min(max, v));
   const emaScore = clamp(((tech.ema9 - tech.ema21) / (tech.price || 1)) * 18000, -100, 100);
+  const macroEmaScore = clamp(((tech.price - tech.ema50) / (tech.price || 1)) * 12000, -100, 100);
   const momScore = clamp(tech.momentum5 * 55 + tech.momentum15 * 22, -100, 100);
-  const rsiScore = tech.rsi14 < 38 ? clamp((42 - tech.rsi14) * 3.8, 10, 95) : tech.rsi14 > 65 ? -clamp((tech.rsi14 - 62) * 3.8, 10, 95) : clamp((50 - tech.rsi14) * 1.1, -35, 35);
+  const rsiScore =
+    tech.rsi14 >= 42 && tech.rsi14 <= 62
+      ? clamp((tech.rsi14 - 48) * 3.2, -30, 55)
+      : tech.rsi14 > 64
+        ? -clamp((tech.rsi14 - 62) * 4, 15, 95)
+        : tech.rsi14 < 36
+          ? clamp((38 - tech.rsi14) * 3.2, 10, 80)
+          : 0;
   const macdScore = clamp((tech.macdHist / (tech.price || 1)) * 45000, -100, 100);
-  const bbScore = tech.bbPercentB < 0.22 ? 68 : tech.bbPercentB > 0.85 ? -62 : clamp((tech.bbPercentB - 0.5) * 80, -50, 50);
-  const volBoost = tech.volumeRatio >= 1.15 ? 45 : tech.volumeRatio < 0.7 ? -25 : 10;
-  const spreadPenalty = spreadBps > 8 ? -40 : 35;
-  const ddPenalty = drawdownPct > maxDrawdownPct * 0.65 ? -55 : 42;
+  const bbScore =
+    tech.bbPercentB >= 0.45 && tech.bbPercentB <= 0.78
+      ? 35
+      : tech.bbPercentB <= 0.4 && tech.bbPercentB >= 0.18
+        ? -35
+        : 0;
 
-  const composite =
-    emaScore * 0.26 +
-    momScore * 0.22 +
-    macdScore * 0.2 +
-    rsiScore * 0.16 +
-    bbScore * 0.08 +
-    (emaScore >= 0 ? volBoost : -volBoost) * 0.08;
+  const dirBias = emaScore * 0.35 + macroEmaScore * 0.25 + macdScore * 0.2 + momScore * 0.2;
+  const volConfirmed = tech.volumeRatio >= 0.85;
+  const volScore = volConfirmed ? (dirBias >= 0 ? 32 : -32) : 0;
+
+  const composite = dirBias + (volConfirmed ? (dirBias >= 0 ? 6 : -6) : -8);
 
   const toSignal = (score: number): TradeSide => {
-    if (score >= 16) return 'BUY';
-    if (score <= -16) return 'SELL';
+    if (score >= 20) return 'BUY';
+    if (score <= -20) return 'SELL';
     return 'SKIP';
   };
 
   const agentVotes = BASE_AGENT_DEFS.map((def) => {
     let score = 0;
-    let note = 'Monitoring OKX orderflow';
+    let note = 'Neutral';
     switch (def.id) {
       case 'momentum':
         score = momScore;
-        note = `5m impulse ${tech.momentum5 >= 0 ? '+' : ''}${tech.momentum5.toFixed(2)}%`;
+        note = `5-bar move ${tech.momentum5 >= 0 ? '+' : ''}${tech.momentum5.toFixed(2)}%`;
         break;
       case 'ema_ribbon':
         score = emaScore;
@@ -225,113 +228,127 @@ export function evaluateQuantDecision(params: {
         break;
       case 'macd_impulse':
         score = macdScore;
-        note = `MACD hist ${tech.macdHist >= 0 ? 'expanding +' : 'fading -'}`;
+        note = `MACD hist ${tech.macdHist >= 0 ? '+' : '-'}`;
         break;
       case 'bollinger':
         score = bbScore;
         note = `BB %B at ${(tech.bbPercentB * 100).toFixed(0)}%`;
         break;
       case 'volume_profile':
-        score = emaScore >= 0 ? volBoost : -volBoost;
-        note = `Volume ${tech.volumeRatio.toFixed(2)}x average`;
+        score = volScore;
+        note = `Volume ${tech.volumeRatio.toFixed(2)}x avg`;
         break;
       case 'orderbook':
-        score = composite * 0.72 + (now % 11) - 5;
-        note = `Bid/Ask tilt ${composite >= 0 ? 'buy-side' : 'ask-side'}`;
+        score = spreadBps <= 6 && volConfirmed ? dirBias * 0.55 : 0;
+        note = spreadBps <= 6 ? `Tight book (${spreadBps.toFixed(1)} bps)` : 'Thin book';
         break;
       case 'whale_flow':
-        score = tech.volumeRatio > 1.25 ? momScore * 0.9 : momScore * 0.35;
-        note = tech.volumeRatio > 1.25 ? 'Large prints detected' : 'Normal print sizes';
+        score = tech.volumeRatio >= 1.25 ? momScore * 0.8 : 0;
+        note = tech.volumeRatio >= 1.25 ? 'Volume spike detected' : 'Normal print size';
         break;
       case 'spread_guard':
-        score = spreadPenalty;
-        note = `Spread ${spreadBps.toFixed(1)} bps`;
+        score = 0;
+        note = spreadBps > 10 ? `Veto: wide spread ${spreadBps.toFixed(1)} bps` : `Spread ${spreadBps.toFixed(1)} bps OK`;
         break;
       case 'volatility_shield':
-        score = tech.atrPct > 1.4 ? -45 : 38;
-        note = `ATR ${tech.atrPct.toFixed(2)}%`;
+        score = 0;
+        note = tech.atrPct > 1.8 ? `High ATR ${tech.atrPct.toFixed(2)}%` : `ATR ${tech.atrPct.toFixed(2)}% OK`;
         break;
       case 'drawdown_shield':
-        score = ddPenalty;
+        score = 0;
         note = `DD ${drawdownPct.toFixed(2)}% / ${maxDrawdownPct.toFixed(1)}% cap`;
         break;
       case 'kelly_sizer':
-        score = clamp(Math.abs(composite) * 0.9, 10, 88) * (composite >= 0 ? 1 : -1);
-        note = `Half-Kelly edge scaling`;
+        score = Math.abs(composite) >= 20 ? (composite >= 0 ? 25 : -25) : 0;
+        note = Math.abs(composite) >= 20 ? 'Setup passes edge threshold' : 'Waiting for edge';
         break;
       case 'regime_ai':
-        score = composite * 0.85;
-        note = tech.regime;
+        score = macroEmaScore;
+        note = `${tech.regime} (vs EMA50)`;
         break;
       case 'correlation':
-        score = emaScore * 0.6;
-        note = 'BTC beta aligned';
+        score = Math.abs(emaScore) >= 18 ? emaScore * 0.65 : 0;
+        note = 'Trend structure check';
         break;
       case 'liquidation':
-        score = tech.bbPercentB > 0.94 || tech.bbPercentB < 0.06 ? -30 : 28;
-        note = 'Clean wick structure';
+        score = 0;
+        note = tech.bbPercentB > 0.94 || tech.bbPercentB < 0.06 ? 'Extreme wick zone' : 'Wick structure clean';
         break;
       case 'okx_executor':
-        score = composite * 0.8;
-        note = 'OKX v5 route ready';
+        score = 0;
+        note = 'OKX v5 route armed';
         break;
     }
     const signal = toSignal(score);
-    const confidence = Math.round(clamp(48 + Math.abs(score) * 0.48, 35, 96));
+    const confidence = Math.round(clamp(48 + Math.abs(score) * 0.48, 38, 95));
     return { id: def.id, signal, confidence, score: Math.round(score), note };
   });
 
   const bullCount = agentVotes.filter((v) => v.signal === 'BUY').length;
   const bearCount = agentVotes.filter((v) => v.signal === 'SELL').length;
 
+  const bullAligned =
+    tech.price > tech.ema50 &&
+    tech.ema9 > tech.ema21 &&
+    tech.macdHist > 0 &&
+    tech.momentum5 > 0.05 &&
+    tech.rsi14 >= 42 &&
+    tech.rsi14 <= 64 &&
+    tech.volumeRatio >= 0.85;
+
+  const bearAligned =
+    tech.price < tech.ema50 &&
+    tech.ema9 < tech.ema21 &&
+    tech.macdHist < 0 &&
+    tech.momentum5 < -0.05 &&
+    tech.rsi14 >= 36 &&
+    tech.rsi14 <= 58 &&
+    tech.volumeRatio >= 0.85;
+
   let action: TradeSide = 'SKIP';
-  let confidence = Math.round(clamp(50 + Math.abs(composite) * 0.62, 40, 95));
-  let reason = `${tech.regime} — waiting for cleaner EMA/RSI consensus (${bullCount}B/${bearCount}S).`;
+  let confidence = Math.round(clamp(48 + Math.abs(composite) * 0.35, 40, 64));
+  let reason = `${tech.regime} — waiting for EMA50 + MACD + Volume consensus (${bullCount}B/${bearCount}S).`;
 
   if (drawdownPct >= maxDrawdownPct * 0.9) {
     action = 'SKIP';
-    confidence = 92;
+    confidence = 90;
     reason = `Drawdown shield holding cash (${drawdownPct.toFixed(2)}% vs ${maxDrawdownPct.toFixed(1)}% limit).`;
-  } else if (spreadBps > 15) {
+  } else if (spreadBps > 10) {
     action = 'SKIP';
-    confidence = 85;
+    confidence = 82;
     reason = `Spread too wide (${spreadBps.toFixed(1)} bps) — avoiding slippage.`;
-  } else if (composite >= 14 && bullCount >= 7) {
+  } else if (bullAligned && composite >= 18 && bullCount >= 5) {
     action = 'BUY';
-    confidence = Math.round(clamp(68 + composite * 0.42 + (tech.volumeRatio > 1.1 ? 5 : 0), 66, 95));
-    reason = `${tech.regime}: ${bullCount}/16 agents bullish, EMA9>EMA21, RSI ${tech.rsi14.toFixed(1)}, Vol ${tech.volumeRatio.toFixed(2)}x.`;
-  } else if (composite <= -14 && bearCount >= 7) {
+    confidence = Math.round(clamp(68 + composite * 0.38 + (tech.volumeRatio > 1.15 ? 4 : 0), 68, 94));
+    reason = `${tech.regime}: ${bullCount} bullish agents, Price>EMA50, EMA9>EMA21, RSI ${tech.rsi14.toFixed(1)}, Vol ${tech.volumeRatio.toFixed(2)}x.`;
+  } else if (bearAligned && composite <= -18 && bearCount >= 5) {
     if (params.hasOpenPosition || allowShorts) {
       action = 'SELL';
-      confidence = Math.round(clamp(68 + Math.abs(composite) * 0.42, 66, 95));
-      reason = `${tech.regime}: ${bearCount}/16 agents bearish, downward MACD momentum, RSI ${tech.rsi14.toFixed(1)}.`;
+      confidence = Math.round(clamp(68 + Math.abs(composite) * 0.38 + (tech.volumeRatio > 1.15 ? 4 : 0), 68, 94));
+      reason = `${tech.regime}: ${bearCount} bearish agents, Price<EMA50, EMA9<EMA21, RSI ${tech.rsi14.toFixed(1)}, Vol ${tech.volumeRatio.toFixed(2)}x.`;
     } else {
       action = 'SKIP';
-      confidence = Math.round(clamp(62 + Math.abs(composite) * 0.35, 58, 86));
-      reason = `Bearish setup detected (${bearCount}/16 agents) — staying flat with shorts disabled.`;
+      confidence = 60;
+      reason = `Bearish setup detected (${bearCount}S) — staying flat with shorts disabled.`;
     }
   }
 
-  // Adaptive volatility SL/TP to preserve asymmetric win-rate and low drawdown
-  const stopLossPct = Number(clamp(Math.max(baseSlPct, tech.atrPct * 1.1), 0.35, 4.5).toFixed(2));
-  const takeProfitPct = Number(clamp(Math.max(baseTpPct, stopLossPct * 1.9), 0.7, 9.5).toFixed(2));
+  const stopLossPct = Number(clamp(Math.max(baseSlPct, tech.atrPct * 1.35), 0.6, 4.5).toFixed(2));
+  const takeProfitPct = Number(clamp(Math.max(baseTpPct, stopLossPct * 2.0), 1.2, 9.5).toFixed(2));
 
   return {
     action,
     confidence,
     stopLossPct,
     takeProfitPct,
-    riskMultiplier: confidence >= 84 ? 1.15 : confidence >= 76 ? 1.0 : 0.75,
+    riskMultiplier: confidence >= 82 ? 1.1 : confidence >= 74 ? 1.0 : 0.85,
     reason,
     source: 'Quant Engine',
     agentVotes,
   };
 }
 
-const GROQ_MODELS = [
-  'openai/gpt-oss-120b',
-  'openai/gpt-oss-20b',
-];
+const GROQ_MODELS = ['openai/gpt-oss-120b', 'openai/gpt-oss-20b'];
 let groqModelIndex = 0;
 
 async function callGroqSignalAgent(prompt: string): Promise<string> {
@@ -356,11 +373,11 @@ async function callGroqSignalAgent(prompt: string): Promise<string> {
             {
               role: 'system',
               content:
-                'Return ONLY valid JSON with keys: action ("BUY"|"SELL"|"SKIP"), confidence (number 0-100), stopLossPct (number), takeProfitPct (number), riskMultiplier (number), reason (string).',
+                'You are an institutional crypto momentum gatekeeper. Return ONLY valid JSON with keys: action ("BUY"|"SELL"|"SKIP"), confidence (number 0-100), stopLossPct (number), takeProfitPct (number), riskMultiplier (number), reason (string). Only approve BUY/SELL (confidence >= 70) when EMA9/21/50, MACD, RSI, and Volume clearly align without chop or exhaustion.',
             },
             { role: 'user', content: prompt },
           ],
-          temperature: 0.2,
+          temperature: 0.15,
         }),
         signal: controller.signal,
       });
@@ -435,19 +452,19 @@ export async function evaluateWithGeminiBrain(params: {
   }
 
   const prompt = [
-    `Pair: ${params.instId} on OKX`,
+    `Pair: ${params.instId} on OKX (5m candles)`,
     `Current Price: ${params.tech.price}`,
     `Regime: ${params.tech.regime} | Trend Bias: ${params.tech.trendBias}`,
     `RSI(14): ${params.tech.rsi14.toFixed(1)} | EMA9: ${params.tech.ema9.toFixed(5)} | EMA21: ${params.tech.ema21.toFixed(5)} | EMA50: ${params.tech.ema50.toFixed(5)}`,
     `MACD Hist: ${params.tech.macdHist.toFixed(6)} | ATR%: ${params.tech.atrPct.toFixed(3)}% | BB %B: ${(params.tech.bbPercentB * 100).toFixed(1)}%`,
     `Volume Ratio: ${params.tech.volumeRatio.toFixed(2)}x | Spread: ${params.spreadBps.toFixed(1)} bps`,
-    `5m Momentum: ${params.tech.momentum5.toFixed(2)}% | 15m Momentum: ${params.tech.momentum15.toFixed(2)}%`,
-    `Account Equity: $${params.equity.toFixed(2)} | Current Drawdown: ${params.drawdownPct.toFixed(2)}% / Cap ${params.maxDrawdownPct}%`,
+    `Recent 5-bar Move: ${params.tech.momentum5.toFixed(2)}% | 15-bar Move: ${params.tech.momentum15.toFixed(2)}%`,
+    `Account Equity: $${params.equity.toFixed(2)} | Drawdown: ${params.drawdownPct.toFixed(2)}% / Cap ${params.maxDrawdownPct}%`,
     `Win Rate: ${params.winRatePct.toFixed(1)}% | Has Open Position: ${params.hasOpenPosition} | Allow Shorts: ${params.allowShorts}`,
     `Recent Outcomes: ${params.recentTradesSummary}`,
     `Default SL%: ${params.baseSlPct}% | Default TP%: ${params.baseTpPct}%`,
-    `Quant Pre-Signal: ${quantBaseline.action} (${quantBaseline.confidence}% conf) - ${quantBaseline.reason}`,
-    `Act as a strict market-structure veto gate. Decide BUY, SELL, or SKIP based on capital preservation, liquidity, and chop avoidance.`,
+    `Quant Candidate: ${quantBaseline.action} (${quantBaseline.confidence}% conf) - ${quantBaseline.reason}`,
+    `Approve BUY/SELL only if trend, momentum, and volume are clean with >=2:1 reward potential. Otherwise return SKIP.`,
   ].join('\n');
 
   try {
@@ -466,9 +483,9 @@ export async function evaluateWithGeminiBrain(params: {
     return {
       action: action === 'SELL' && !params.hasOpenPosition && !params.allowShorts ? 'SKIP' : action,
       confidence: Math.round(clamp(normalizedConf, 35, 97)),
-      stopLossPct: Number(clamp(Number(parsed.stopLossPct ?? params.baseSlPct), 0.3, 5).toFixed(2)),
-      takeProfitPct: Number(clamp(Number(parsed.takeProfitPct ?? params.baseTpPct), 0.6, 12).toFixed(2)),
-      riskMultiplier: Number(clamp(Number(parsed.riskMultiplier ?? 1), 0.4, 1.3).toFixed(2)),
+      stopLossPct: Number(clamp(Number(parsed.stopLossPct ?? quantBaseline.stopLossPct), 0.6, 5).toFixed(2)),
+      takeProfitPct: Number(clamp(Number(parsed.takeProfitPct ?? quantBaseline.takeProfitPct), 1.2, 12).toFixed(2)),
+      riskMultiplier: Number(clamp(Number(parsed.riskMultiplier ?? 1), 0.5, 1.25).toFixed(2)),
       reason: String(parsed.reason || 'Groq AI signal decision').slice(0, 140),
       source: 'Groq AI',
       agentVotes: quantBaseline.agentVotes,
