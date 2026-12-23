@@ -7,66 +7,62 @@ interface BotAvatarProps {
   className?: string;
 }
 
-export function BotAvatar({ mood = 'SKIP', size = 36, running = true, className = '' }: BotAvatarProps) {
-  const eyeColor =
+export function BotAvatar({ mood = 'SKIP', size = 38, running = true, className = '' }: BotAvatarProps) {
+  const accent =
     !running
       ? '#64748B'
       : mood === 'BUY'
-        ? '#0EA96B'
+        ? '#10B981'
         : mood === 'SELL'
-          ? '#E11D48'
-          : '#0C1210';
+          ? '#F43F5E'
+          : '#22D3EE';
 
-  const glowColor =
-    mood === 'BUY'
-      ? 'rgba(14, 169, 107, 0.25)'
-      : mood === 'SELL'
-        ? 'rgba(225, 29, 72, 0.25)'
-        : 'rgba(12, 18, 16, 0.08)';
+  const glow =
+    !running
+      ? 'rgba(100, 116, 139, 0.2)'
+      : mood === 'BUY'
+        ? 'rgba(16, 185, 129, 0.4)'
+        : mood === 'SELL'
+          ? 'rgba(244, 63, 94, 0.4)'
+          : 'rgba(34, 211, 238, 0.4)';
 
   return (
     <div
-      className={`relative inline-flex items-center justify-center rounded-xl bg-white border border-[#DCE5E0] shrink-0 select-none ${className}`}
+      className={`relative inline-flex items-center justify-center rounded-xl bg-[#070B12] border border-[#1E2B3D] shrink-0 select-none ${className}`}
       style={{
         width: size,
         height: size,
-        boxShadow: `0 2px 10px ${glowColor}, inset 0 -2px 4px rgba(12,18,16,0.06)`,
+        boxShadow: `0 0 18px ${glow}, inset 0 0 10px rgba(34, 211, 238, 0.08)`,
       }}
       aria-hidden="true"
     >
-      <svg viewBox="0 0 48 48" className="w-[82%] h-[82%]">
+      <svg viewBox="0 0 48 48" className="w-[84%] h-[84%]">
         <defs>
-          <linearGradient id="orbShell" x1="0" y1="0" x2="1" y2="1">
-            <stop offset="0%" stopColor="#FFFFFF" />
-            <stop offset="100%" stopColor="#EBF2EE" />
+          <linearGradient id="astraChromaRing" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0%" stopColor="#22D3EE" />
+            <stop offset="50%" stopColor="#A855F7" />
+            <stop offset="100%" stopColor="#10B981" />
           </linearGradient>
         </defs>
-        <circle cx="24" cy="24" r="20" fill="url(#orbShell)" stroke="#0C1210" strokeWidth="2.6" />
-        <path
-          d="M12 18C14 13.5 18.5 11 24 11"
-          fill="none"
-          stroke="#FFFFFF"
-          strokeWidth="2.4"
-          strokeLinecap="round"
-        />
-        {/* Expressive tilted visor eyes inspired by the reference video */}
+        <circle cx="24" cy="24" r="20" fill="#030508" stroke="url(#astraChromaRing)" strokeWidth="2.4" />
+        <circle cx="24" cy="24" r="14.5" fill="none" stroke={accent} strokeOpacity="0.35" strokeWidth="1" strokeDasharray="2 3" />
         <rect
-          x="14"
-          y="18"
-          width="5.2"
-          height="10.5"
-          rx="2.6"
-          fill={eyeColor}
-          transform="rotate(-12 16.6 23.25)"
+          x="14.5"
+          y="17.5"
+          width="5"
+          height="11.5"
+          rx="2.5"
+          fill={accent}
+          transform="rotate(-12 17 23.25)"
         />
         <rect
           x="25.5"
-          y="17"
-          width="5.2"
-          height="12"
-          rx="2.6"
-          fill={eyeColor}
-          transform="rotate(-12 28.1 23)"
+          y="16.5"
+          width="5"
+          height="13"
+          rx="2.5"
+          fill={accent}
+          transform="rotate(-12 28 23)"
         />
       </svg>
     </div>
