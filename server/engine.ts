@@ -70,28 +70,28 @@ interface ExitGuardConfig {
   minTrailArmPct: number;
   trailLockFraction: number;
   roundTripFeeBufferPct: number;
-  maxOverboughtRsi: number;
-  maxSpreadBps: number;
-  macroRedThresholdPct: number;
-}
+  app.post('/api/bot/scan', async (req: Request, res: Response) => {
+  const { instId } = (req.body ?? {}) as { instId?: unknown };
+  const target = typeof instId === 'string' && instId.trim() ? instId.trim() : undefined;
+  try {
+    const engineAny = engine as unknown as Record<string, unknown>;
+    const scanFn =
+      typeof engineAny.runAiScanCycle === 'function'
+        ? (engineAny.runAiScanCycle as (pair?: string) => Promise<unknown> | unknown)
+        : null;
 
-const DEFAULT_EXIT_GUARD: ExitGuardConfig = {
-  minTrailArmPct: 0.45,
-  trailLockFraction: 0.55,
-  roundTripFeeBufferPct: 0.14,
-  maxOverboughtRsi: 68,
-  maxSpreadBps: 12,
-  macroRedThresholdPct: -1.5,
-};
+    if (!scanFn) {
+      res.status(500).json({ ok: false, error: 'runAiScanCycle not found on engine' });
+      return;
+    }
 
-function computeFeeSafeTrailingStop(
-  side: 'LONG' | 'SHORT',
-  entryPrice: number,
-  peakOrTroughPrice: number,
-  currentSl: number,
-  cfg: ExitGuardConfig = DEFAULT_EXIT_GUARD
-): number {
-  const movePct =
+    await scanFn.call(engine, target);
+    res.json({ ok: true, state: engine.getState() });
+  } catch (err) {
+    const error = err instanceof Error ? err.message : String(err);
+    res.status(500).json({ ok: false, error });
+  }
+});
     side === 'LONG'
       ? (peakOrTroughPrice - entryPrice) / entryPrice
       : (entryPrice - peakOrTroughPrice) / entryPrice;
