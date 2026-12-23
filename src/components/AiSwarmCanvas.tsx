@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   BarChart3,
@@ -15,6 +15,7 @@ import {
   Zap,
 } from 'lucide-react';
 import type { AgentNodeState, TradeSide } from '../types';
+import { formatPrice } from '../utils/format';
 
 interface AiSwarmCanvasProps {
   agents: AgentNodeState[];
@@ -22,6 +23,8 @@ interface AiSwarmCanvasProps {
   confidence: number;
   running: boolean;
   symbol: string;
+  price?: number;
+  regime?: string;
   onScanNow: () => void;
 }
 
@@ -44,48 +47,24 @@ const ICONS = [
   Zap,
 ];
 
-// Carefully balanced orbital coordinates around center (320, 175) inside 640x350 viewBox
 const NODE_POSITIONS: Array<{ x: number; y: number }> = [
-  // Inner ring (6 high-priority agents)
-  { x: 320, y: 58 },
-  { x: 422, y: 112 },
-  { x: 422, y: 238 },
-  { x: 320, y: 292 },
-  { x: 218, y: 238 },
-  { x: 218, y: 112 },
-  // Outer ring (10 specialist agents)
-  { x: 162, y: 74 },
-  { x: 108, y: 146 },
-  { x: 114, y: 224 },
-  { x: 186, y: 294 },
-  { x: 454, y: 294 },
-  { x: 526, y: 224 },
-  { x: 532, y: 146 },
-  { x: 478, y: 74 },
-  { x: 256, y: 46 },
-  { x: 384, y: 46 },
+  { x: 320, y: 48 },
+  { x: 438, y: 88 },
+  { x: 472, y: 185 },
+  { x: 438, y: 282 },
+  { x: 320, y: 322 },
+  { x: 202, y: 282 },
+  { x: 168, y: 185 },
+  { x: 202, y: 88 },
+  { x: 112, y: 58 },
+  { x: 76, y: 138 },
+  { x: 78, y: 236 },
+  { x: 126, y: 318 },
+  { x: 514, y: 318 },
+  { x: 562, y: 236 },
+  { x: 564, y: 138 },
+  { x: 528, y: 58 },
 ];
-
-// Deterministic micro-sensor dots ("70 sensors") matching the video's clean ambient field
-function createSensorDots() {
-  const dots: Array<{ x: number; y: number; r: number; color: string; opacity: number }> = [];
-  const palette = ['#0EA96B', '#0891B2', '#6366F1', '#F59E0B', '#94A3B8'];
-  for (let i = 0; i < 64; i++) {
-    const angle = (i * 2.399963) % (Math.PI * 2);
-    const radius = 64 + ((i * 29) % 142);
-    const x = 320 + Math.cos(angle) * (radius * 1.18);
-    const y = 175 + Math.sin(angle) * (radius * 0.78);
-    if (x < 24 || x > 616 || y < 18 || y > 332) continue;
-    dots.push({
-      x,
-      y,
-      r: (i % 3) * 0.75 + 1.4,
-      color: palette[i % palette.length],
-      opacity: 0.25 + ((i * 17) % 45) / 100,
-    });
-  }
-  return dots;
-}
 
 export function AiSwarmCanvas({
   agents,
@@ -93,232 +72,348 @@ export function AiSwarmCanvas({
   confidence,
   running,
   symbol,
+  price = 0,
+  regime = 'Scanning',
   onScanNow,
 }: AiSwarmCanvasProps) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const sensorDots = useMemo(() => createSensorDots(), []);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const containerRef = useRef<HTMLDivElement | null>(null);
 
   const selectedAgent = agents.find((a) => a.id === selectedId) ?? null;
 
-  const orbStroke =
-    !running
-      ? '#94A3B8'
-      : action === 'BUY'
-        ? '#0EA96B'
-        : action === 'SELL'
-          ? '#E11D48'
-          : '#0C1210';
+  const counts = useMemo(() => {
+    let buy = 0;
+    let sell = 0;
+    let skip = 0;
+    for (const a of agents) {
+      if (a.signal === 'BUY') buy++;
+      else if (a.signal === 'SELL') sell++;
+      else skip++;
+    }
+    return { buy, sell, skip };
+  }, [agents]);
 
-  const orbGlow =
-    action === 'BUY'
-      ? 'rgba(14, 169, 107, 0.22)'
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    const container = containerRef.current;
+    if (!canvas || !container) return;
+
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    let rafId = 0;
+    let angleOffset = 0;
+
+    const particles = Array.from({ length: 95 }, (_, i) => ({
+      angle: (i / 95) * Math.PI * 2,
+      radius: 44 + ((i * 37) % 108),
+      speed: (0.004 + ((i % 7) * 0.0014)) * (i % 2 === 0 ? 1 : 0.72),
+      hue: (i * 11) % 360,
+      size: 1 + (i % 3) * 0.65,
+    }));
+
+    const render = () => {
+      const rect = container.getBoundingClientRect();
+      const w = Math.max(300, Math.floor(rect.width));
+      const h = Math.max(290, Math.floor(rect.height));
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+      if (canvas.width !== w * dpr || canvas.height !== h * dpr) {
+        canvas.width = w * dpr;
+        canvas.height = h * dpr;
+        canvas.style.width = `${w}px`;
+        canvas.style.height = `${h}px`;
+      }
+
+      ctx.save();
+      ctx.scale(dpr, dpr);
+      ctx.clearRect(0, 0, w, h);
+
+      const cx = w / 2;
+      const cy = h / 2 - 4;
+      const maxR = Math.min(w, h) * 0.43;
+
+      const glowHue = action === 'BUY' ? 158 : action === 'SELL' ? 346 : 192;
+      const bgGlow = ctx.createRadialGradient(cx, cy, maxR * 0.14, cx, cy, maxR * 1.18);
+      bgGlow.addColorStop(0, `hsla(${glowHue}, 90%, 55%, 0.22)`);
+      bgGlow.addColorStop(0.38, 'rgba(168, 85, 247, 0.12)');
+      bgGlow.addColorStop(0.68, 'rgba(34, 211, 238, 0.07)');
+      bgGlow.addColorStop(1, 'rgba(5, 7, 11, 0)');
+      ctx.fillStyle = bgGlow;
+      ctx.beginPath();
+      ctx.arc(cx, cy, maxR * 1.2, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.strokeStyle = 'rgba(56, 189, 248, 0.14)';
+      ctx.lineWidth = 1;
+      [0.42, 0.68, 0.94, 1.12].forEach((mult, idx) => {
+        ctx.beginPath();
+        if (idx % 2 === 1) ctx.setLineDash([3, 5]);
+        else ctx.setLineDash([]);
+        ctx.arc(cx, cy, maxR * mult, 0, Math.PI * 2);
+        ctx.stroke();
+      });
+      ctx.setLineDash([]);
+
+      const filamentCount = 26;
+      const speedMult = running ? (action === 'SKIP' ? 0.0085 : 0.014) : 0.0015;
+      if (!reducedMotion) {
+        angleOffset += speedMult;
+      }
+
+      ctx.globalCompositeOperation = 'lighter';
+      for (let i = 0; i < filamentCount; i++) {
+        const baseAngle = (i / filamentCount) * Math.PI * 2 + angleOffset;
+        const hue = (i * (360 / filamentCount) + angleOffset * 45) % 360;
+        const rStart = maxR * 1.05;
+        const rMid = maxR * 0.64;
+        const rEnd = maxR * 0.25;
+
+        const x1 = cx + Math.cos(baseAngle) * rStart;
+        const y1 = cy + Math.sin(baseAngle) * rStart;
+        const cpx = cx + Math.cos(baseAngle + 0.72) * rMid;
+        const cpy = cy + Math.sin(baseAngle + 0.72) * rMid;
+        const x2 = cx + Math.cos(baseAngle + 1.48) * rEnd;
+        const y2 = cy + Math.sin(baseAngle + 1.48) * rEnd;
+
+        const grad = ctx.createLinearGradient(x1, y1, x2, y2);
+        grad.addColorStop(0, `hsla(${hue}, 95%, 62%, 0.03)`);
+        grad.addColorStop(0.5, `hsla(${(hue + 28) % 360}, 95%, 62%, 0.42)`);
+        grad.addColorStop(1, `hsla(${(hue + 55) % 360}, 100%, 72%, 0.78)`);
+
+        ctx.strokeStyle = grad;
+        ctx.lineWidth = 1.65;
+        ctx.beginPath();
+        ctx.moveTo(x1, y1);
+        ctx.quadraticCurveTo(cpx, cpy, x2, y2);
+        ctx.stroke();
+      }
+
+      for (const p of particles) {
+        if (!reducedMotion) {
+          p.angle += p.speed * (running ? 1.15 : 0.25);
+        }
+        const scaledR = (p.radius / 155) * maxR;
+        const px = cx + Math.cos(p.angle) * scaledR;
+        const py = cy + Math.sin(p.angle) * scaledR;
+        ctx.fillStyle = `hsla(${(p.hue + angleOffset * 30) % 360}, 95%, 68%, 0.78)`;
+        ctx.beginPath();
+        ctx.arc(px, py, p.size, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.globalCompositeOperation = 'source-over';
+
+      const coreR = Math.max(28, maxR * 0.27);
+      const rimColor = !running
+        ? '#64748B'
+        : action === 'BUY'
+          ? '#10B981'
+          : action === 'SELL'
+            ? '#F43F5E'
+            : '#22D3EE';
+
+      ctx.beginPath();
+      ctx.arc(cx, cy, coreR + 5, 0, Math.PI * 2);
+      ctx.strokeStyle = rimColor;
+      ctx.lineWidth = 2;
+      ctx.globalAlpha = 0.65;
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+
+      const coreGrad = ctx.createRadialGradient(cx, cy, coreR * 0.2, cx, cy, coreR);
+      coreGrad.addColorStop(0, '#010204');
+      coreGrad.addColorStop(0.85, '#030509');
+      coreGrad.addColorStop(1, '#09111D');
+      ctx.fillStyle = coreGrad;
+      ctx.beginPath();
+      ctx.arc(cx, cy, coreR, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.restore();
+
+      if (!reducedMotion) {
+        rafId = requestAnimationFrame(render);
+      }
+    };
+
+    render();
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+    };
+  }, [action, running]);
+
+  const orbAccent = !running
+    ? '#64748B'
+    : action === 'BUY'
+      ? '#10B981'
       : action === 'SELL'
-        ? 'rgba(225, 29, 72, 0.20)'
-        : 'rgba(14, 169, 107, 0.12)';
+        ? '#F43F5E'
+        : '#22D3EE';
 
-  const signalArcColor = (sig: TradeSide) =>
-    sig === 'BUY' ? '#0EA96B' : sig === 'SELL' ? '#E11D48' : '#CBD5D0';
+  const signalColor = (sig: TradeSide) =>
+    sig === 'BUY' ? '#10B981' : sig === 'SELL' ? '#F43F5E' : '#64748B';
 
   return (
-    <div className="relative flex flex-col items-center justify-center w-full h-full min-h-[300px] select-none overflow-hidden">
-      <svg
-        viewBox="0 0 640 350"
-        className="w-full h-full max-h-[340px]"
-        role="img"
-        aria-label="16-agent autonomous AI trading swarm visualization"
-      >
-        <defs>
-          <radialGradient id="swarmAmbient" cx="50%" cy="50%" r="50%">
-            <stop offset="0%" stopColor={orbGlow} />
-            <stop offset="55%" stopColor="rgba(14, 169, 107, 0.04)" />
-            <stop offset="100%" stopColor="rgba(255, 255, 255, 0)" />
-          </radialGradient>
-          <linearGradient id="orbFill" x1="0" y1="0" x2="1" y2="1">
-            <stop offset="0%" stopColor="#FFFFFF" />
-            <stop offset="100%" stopColor="#ECF4F0" />
-          </linearGradient>
-          <filter id="orbShadow" x="-30%" y="-30%" width="160%" height="160%">
-            <feDropShadow dx="0" dy="8" stdDeviation="12" floodColor={orbGlow} floodOpacity="0.9" />
-          </filter>
-        </defs>
+    <div className="relative flex flex-col w-full h-full min-h-[340px] select-none overflow-hidden">
+      <div className="flex items-center justify-between px-3 pt-2 text-[10px] font-mono tabular-nums text-[#7C8EA6] z-10">
+        <div className="flex items-center gap-2">
+          <span className="text-[#22D3EE] font-bold">CHROMA SWARM</span>
+          <span className="text-[#334155]">|</span>
+          <span>
+            <strong className="text-[#10B981]">{counts.buy}B</strong> /{' '}
+            <strong className="text-[#F43F5E]">{counts.sell}S</strong> /{' '}
+            <strong className="text-[#94A3B8]">{counts.skip}N</strong>
+          </span>
+        </div>
+        <div className="flex items-center gap-2">
+          <span className="text-[#E6EDF5] font-semibold">{symbol}/USDT</span>
+          {price > 0 && <span className="text-[#22D3EE]">{formatPrice(price)}</span>}
+        </div>
+      </div>
 
-        {/* Ambient radial field */}
-        <ellipse cx="320" cy="175" rx="250" ry="150" fill="url(#swarmAmbient)" />
+      <div ref={containerRef} className="relative flex-1 w-full min-h-[295px]">
+        <canvas ref={canvasRef} className="absolute inset-0 block w-full h-full pointer-events-none" />
 
-        {/* Concentric radar orbit rings */}
-        <circle cx="320" cy="175" r="56" fill="none" stroke="#DCE5E0" strokeWidth="1" strokeDasharray="3 4" />
-        <circle cx="320" cy="175" r="108" fill="none" stroke="#E2E8E4" strokeWidth="1" />
-        <ellipse
-          cx="320"
-          cy="175"
-          rx="184"
-          ry="126"
-          fill="none"
-          stroke="#E7ECE9"
-          strokeWidth="1"
-          strokeDasharray="2 5"
-        />
-
-        {/* Delicate floating sensor dots */}
-        {sensorDots.map((d, i) => (
-          <circle key={i} cx={d.x} cy={d.y} r={d.r} fill={d.color} opacity={d.opacity} />
-        ))}
-
-        {/* Signal beam links connecting all 16 specialist agents to the central AI Brain */}
-        {agents.map((agent, idx) => {
-          const pos = NODE_POSITIONS[idx] ?? { x: 320, y: 60 };
-          const isActive = agent.active || agent.id === selectedId;
-          const color = signalArcColor(agent.signal);
-          return (
-            <line
-              key={`line-${agent.id}`}
-              x1={pos.x}
-              y1={pos.y}
-              x2="320"
-              y2="175"
-              stroke={isActive ? color : '#E0E7E3'}
-              strokeWidth={isActive ? 1.8 : 0.9}
-              strokeOpacity={isActive ? 0.72 : 0.65}
-              strokeDasharray={isActive ? undefined : '2 4'}
-            />
-          );
-        })}
-
-        {/* Pulsing radar halo around central AI orb */}
-        {running && (
-          <circle
-            cx="320"
-            cy="175"
-            r="46"
-            fill="none"
-            stroke={orbStroke}
-            strokeWidth="1.5"
-            className="animate-soft-ring"
-            style={{ transformOrigin: '320px 175px' }}
-          />
-        )}
-
-        {/* Central Autonomous AI Brain Orb */}
-        <g
-          transform="translate(320, 175)"
-          filter="url(#orbShadow)"
-          onClick={onScanNow}
-          className="cursor-pointer"
+        <svg
+          viewBox="0 0 640 370"
+          className="relative z-10 w-full h-full max-h-[360px]"
+          role="img"
+          aria-label="16-agent autonomous AI chroma vortex visualization"
         >
-          <circle r="40" fill="#FFFFFF" stroke="#E2E8E4" strokeWidth="1" />
-          <circle r="33" fill="url(#orbFill)" stroke={orbStroke} strokeWidth="3.2" />
-          {/* Gloss arc */}
-          <path
-            d="M -20 -8 A 22 22 0 0 1 -2 -22"
-            fill="none"
-            stroke="#FFFFFF"
-            strokeWidth="3.4"
-            strokeLinecap="round"
-          />
-          {/* Expressive slanted eyes matching the video centerpiece */}
-          <rect
-            x="-13"
-            y="-10"
-            width="8"
-            height="17"
-            rx="4"
-            fill={orbStroke}
-            transform="rotate(-12 -9 -1.5)"
-          />
-          <rect
-            x="4"
-            y="-12"
-            width="8"
-            height="19"
-            rx="4"
-            fill={orbStroke}
-            transform="rotate(-12 8 -2.5)"
-          />
-          {/* Tiny confidence arc */}
-          <text
-            y="53"
-            textAnchor="middle"
-            className="font-mono text-[10px] font-semibold fill-[#5F7069]"
-          >
-            {symbol} · {Math.round(confidence)}%
-          </text>
-        </g>
-
-        {/* 16 Orbiting Specialist AI Agent Nodes */}
-        {agents.map((agent, idx) => {
-          const pos = NODE_POSITIONS[idx] ?? { x: 320, y: 60 };
-          const IconComp = ICONS[idx % ICONS.length];
-          const isSelected = agent.id === selectedId;
-          const borderColor = agent.active ? signalArcColor(agent.signal) : isSelected ? '#0C1210' : '#DCE5E0';
-          const bgFill =
-            agent.active && agent.signal === 'BUY'
-              ? '#ECFDF5'
-              : agent.active && agent.signal === 'SELL'
-                ? '#FFF1F2'
-                : '#FFFFFF';
-
-          return (
-            <g
-              key={agent.id}
-              transform={`translate(${pos.x}, ${pos.y})`}
-              onClick={() => setSelectedId(isSelected ? null : agent.id)}
-              className="cursor-pointer transition-transform duration-150"
-            >
-              {agent.active && (
-                <circle r="21" fill="none" stroke={signalArcColor(agent.signal)} strokeWidth="1.2" opacity="0.45" />
-              )}
-              <circle
-                r={isSelected ? 19 : 16.5}
-                fill={bgFill}
-                stroke={borderColor}
-                strokeWidth={agent.active || isSelected ? 2 : 1.15}
+          {agents.map((agent, idx) => {
+            const pos = NODE_POSITIONS[idx] ?? { x: 320, y: 50 };
+            const isActive = agent.active || agent.id === selectedId;
+            const color = signalColor(agent.signal);
+            return (
+              <line
+                key={`beam-${agent.id}`}
+                x1={pos.x}
+                y1={pos.y}
+                x2="320"
+                y2="185"
+                stroke={isActive ? color : '#1E293B'}
+                strokeWidth={isActive ? 1.5 : 0.8}
+                strokeOpacity={isActive ? 0.65 : 0.45}
+                strokeDasharray={isActive ? undefined : '2 4'}
               />
-              <foreignObject x="-9" y="-9" width="18" height="18" className="pointer-events-none">
-                <div className="w-full h-full flex items-center justify-center">
-                  <IconComp
-                    size={12}
-                    strokeWidth={2.2}
-                    style={{ color: agent.active ? signalArcColor(agent.signal) : agent.color }}
-                  />
-                </div>
-              </foreignObject>
-              <text
-                y="27"
-                textAnchor="middle"
-                className="font-mono text-[8.5px] font-semibold fill-[#5F7069]"
-              >
-                {agent.shortLabel}
-              </text>
-            </g>
-          );
-        })}
-      </svg>
+            );
+          })}
 
-      {/* Selected agent inspector bar (unboxed subtle line, only when clicked) */}
-      <div className="w-full px-4 pt-1 min-h-[26px] flex items-center justify-center text-xs text-[#5F7069]">
+          <g transform="translate(320, 185)" onClick={onScanNow} className="cursor-pointer">
+            <circle r="44" fill="transparent" />
+            <text
+              y="-3"
+              textAnchor="middle"
+              className="font-mono text-[11px] font-extrabold tracking-wider"
+              fill={orbAccent}
+            >
+              {action}
+            </text>
+            <text
+              y="13"
+              textAnchor="middle"
+              className="font-mono text-[11px] font-bold"
+              fill="#E6EDF5"
+            >
+              {Math.round(confidence)}%
+            </text>
+            <text
+              y="55"
+              textAnchor="middle"
+              className="font-mono text-[9.5px] font-semibold"
+              fill="#94A3B8"
+            >
+              TAP CORE TO SCAN
+            </text>
+          </g>
+
+          {agents.map((agent, idx) => {
+            const pos = NODE_POSITIONS[idx] ?? { x: 320, y: 50 };
+            const IconComp = ICONS[idx % ICONS.length];
+            const isSelected = agent.id === selectedId;
+            const sigCol = signalColor(agent.signal);
+            const strokeCol = isSelected ? '#22D3EE' : agent.active ? sigCol : '#1F2D40';
+            const fillCol =
+              agent.active && agent.signal === 'BUY'
+                ? 'rgba(16, 185, 129, 0.14)'
+                : agent.active && agent.signal === 'SELL'
+                  ? 'rgba(244, 63, 94, 0.14)'
+                  : 'rgba(10, 15, 24, 0.88)';
+
+            return (
+              <g
+                key={agent.id}
+                transform={`translate(${pos.x}, ${pos.y})`}
+                onClick={() => setSelectedId(isSelected ? null : agent.id)}
+                className="cursor-pointer"
+              >
+                {agent.active && (
+                  <circle r="21" fill="none" stroke={sigCol} strokeWidth="1" strokeOpacity="0.45" />
+                )}
+                <circle
+                  r={isSelected ? 18.5 : 16}
+                  fill={fillCol}
+                  stroke={strokeCol}
+                  strokeWidth={agent.active || isSelected ? 1.8 : 1.1}
+                />
+                <foreignObject x="-9" y="-9" width="18" height="18" className="pointer-events-none">
+                  <div className="w-full h-full flex items-center justify-center">
+                    <IconComp
+                      size={12}
+                      strokeWidth={2.2}
+                      style={{ color: agent.active ? sigCol : '#7C8EA6' }}
+                    />
+                  </div>
+                </foreignObject>
+                <text
+                  y="27"
+                  textAnchor="middle"
+                  className="font-mono text-[8.5px] font-bold"
+                  fill={agent.active ? '#E6EDF5' : '#64748B'}
+                >
+                  {agent.shortLabel}
+                </text>
+              </g>
+            );
+          })}
+        </svg>
+      </div>
+
+      <div className="px-3 py-1.5 border-t border-[#182232] bg-[#070B12]/80 flex flex-wrap items-center justify-between gap-2 text-[10.5px] font-mono">
         {selectedAgent ? (
-          <div className="flex items-center gap-2 font-mono text-[11px] text-[#0C1210]">
-            <span className="font-semibold">{selectedAgent.name}</span>
-            <span aria-hidden="true" className="text-[#CBD5D0]">·</span>
+          <div className="flex items-center gap-2 text-[#E6EDF5] min-w-0">
+            <span className="font-bold text-[#22D3EE] shrink-0">{selectedAgent.name}</span>
+            <span className="text-[#334155]">·</span>
             <span
               className={
                 selectedAgent.signal === 'BUY'
-                  ? 'text-[#0EA96B] font-semibold'
+                  ? 'text-[#10B981] font-bold shrink-0'
                   : selectedAgent.signal === 'SELL'
-                    ? 'text-[#E11D48] font-semibold'
-                    : 'text-[#64746E]'
+                    ? 'text-[#F43F5E] font-bold shrink-0'
+                    : 'text-[#94A3B8] shrink-0'
               }
             >
               {selectedAgent.signal} ({selectedAgent.confidence}%)
             </span>
-            <span aria-hidden="true" className="text-[#CBD5D0]">·</span>
-            <span className="text-[#5F7069] truncate max-w-[260px]">{selectedAgent.note}</span>
+            <span className="text-[#334155]">·</span>
+            <span className="text-[#94A3B8] truncate">{selectedAgent.note}</span>
           </div>
         ) : (
-          <span className="font-mono text-[10.5px] text-[#7A8A83]">
-            Click orb to run AI evaluation · Click any agent node to inspect signal
-          </span>
+          <div className="flex items-center gap-2 text-[#7C8EA6]">
+            <span className="text-[#22D3EE] font-semibold">CHROMA</span>
+            <span>/</span>
+            <span className="text-[#A855F7] font-semibold">ENTROPY</span>
+            <span>/</span>
+            <span className={running ? 'text-[#10B981] font-semibold' : 'text-[#F59E0B] font-semibold'}>
+              {running ? 'RUN' : 'HOLD'}
+            </span>
+            <span className="text-[#334155] hidden sm:inline">·</span>
+            <span className="hidden sm:inline text-[#94A3B8]">{regime}</span>
+          </div>
         )}
+        <span className="text-[9.5px] text-[#5B6E87]">TAP NODE TO INSPECT</span>
       </div>
     </div>
   );
