@@ -451,7 +451,8 @@ export async function evaluateWithGeminiBrain(params: {
     if ((process.env.GROQ_API_KEY || process.env['okx-api-key']) && prompt) {
       try {
         const groqRaw = await callGroqFallback(prompt);
-        const cleaned = groqRaw.replace(/```json|```/g, '').trim();
+      console.log('Groq AI called:', groqRaw.slice(0, 120));
+      const cleaned = groqRaw.replace(/```json|```/g, '').trim();
         const parsed = JSON.parse(cleaned) as {
           action?: string;
           confidence?: number;
