@@ -13,14 +13,13 @@ import type {
   RiskConfig,
   ScannerSnapshot,
   TradeRecord,
-  TradeSide,
 } from '../src/types.ts';
 import {
   BASE_AGENT_DEFS,
   computeTechnicals,
   evaluateQuantDecision,
   evaluateWithGeminiBrain,
-  hasGeminiApiKey,
+  hasGroqApiKey,
 } from './aiBrain.ts';
 import {
   WATCH_PAIRS,
@@ -66,6 +65,7 @@ function generateInitialCandles(basePrice: number, volScale: number, count = 60)
   }
   return candles;
 }
+
 interface ExitGuardConfig {
   minTrailArmPct: number;
   trailLockFraction: number;
@@ -91,20 +91,22 @@ function computeFeeSafeTrailingStop(
   currentSl: number,
   cfg: ExitGuardConfig = DEFAULT_EXIT_GUARD
 ): number {
-  const movePct =
+  const moveRatio =
     side === 'LONG'
       ? (peakOrTroughPrice - entryPrice) / entryPrice
       : (entryPrice - peakOrTroughPrice) / entryPrice;
-  if (movePct < Math.max(cfg.minTrailArmPct, cfg.roundTripFeeBufferPct * 2.5)) {
+  const minArmRatio = Math.max(cfg.minTrailArmPct / 100, (cfg.roundTripFeeBufferPct * 2.5) / 100);
+  if (moveRatio < minArmRatio) {
     return currentSl;
   }
+  const feeRatio = cfg.roundTripFeeBufferPct / 100;
   if (side === 'LONG') {
     const locked = entryPrice + (peakOrTroughPrice - entryPrice) * cfg.trailLockFraction;
-    const feeFloor = entryPrice * (1 + cfg.roundTripFeeBufferPct);
+    const feeFloor = entryPrice * (1 + feeRatio);
     return Math.max(currentSl, locked, feeFloor);
   }
   const locked = entryPrice - (entryPrice - peakOrTroughPrice) * cfg.trailLockFraction;
-  const feeCeiling = entryPrice * (1 - cfg.roundTripFeeBufferPct);
+  const feeCeiling = entryPrice * (1 - feeRatio);
   return Math.min(currentSl, locked, feeCeiling);
 }
 
@@ -139,7 +141,22 @@ function shouldBlockEntry(params: {
   }
   return { blocked: false, reason: '' };
 }
+
+const HIGH_BETA_PAIRS = new Set([
+  'DOGE-USDT',
+  'BONK-USDT',
+  'BOME-USDT',
+  'AIXBT-USDT',
+  'ACT-USDT',
+  'APE-USDT',
+]);
+
 export class TradingDeskEngine {
+  private running = true;
+  private startedAt = Date.now();
+  private dataSource: 'okx-live' | 'market-sim' = 'market-sim';
+  private dataSourceMessage = 'Initializing OKX v5 Market Feed...';
+
   private selectedInstId = 'BTC-USDT';
   private scansCount = 0;
   private cashBalance = 120;
@@ -191,7 +208,7 @@ export class TradingDeskEngine {
     trailingStopEnabled: true,
     trailingStopPct: 0.55,
     maxDailyDrawdownPct: 6.5,
-    minConfidence: 70, // BOT RULE: Minimum confidence needed before opening a trade (70 = strict, lower to ~60 if testing)
+    minConfidence: 70,
     cooldownLosses: 3,
     cooldownSec: 45,
     engineMode: 'hybrid-ai',
@@ -212,7 +229,7 @@ export class TradingDeskEngine {
     action: 'SKIP',
     instId: 'BTC-USDT',
     symbol: 'BTC',
-    confidence: 62, // FALLBACK/DEFAULT: Starting confidence before a real Groq scan overwrites it
+    confidence: 62,
     reason: 'Calibrating 16 specialist agents on OKX orderflow.',
     source: 'Quant Engine',
     price: 94250,
@@ -232,7 +249,7 @@ export class TradingDeskEngine {
     volumeRatio: 1.0,
     spreadBps: 1.2,
     recommendation: 'SKIP',
-    confidence: 62, // FALLBACK/DEFAULT: Placeholder confidence on the scanner card until live scan data replaces it
+    confidence: 62,
     rationale: 'Scanning OKX spot liquidity and momentum.',
     source: 'Quant Engine',
     evaluatedAt: Date.now(),
@@ -272,7 +289,7 @@ export class TradingDeskEngine {
     this.agents = BASE_AGENT_DEFS.map((def) => ({
       ...def,
       signal: 'SKIP',
-      confidence: 50, // STARTUP VALUE: Initial confidence for each agent before first market scan
+      confidence: 50,
       score: 0,
       note: 'Awaiting initial sweep',
       active: false,
@@ -422,7 +439,6 @@ export class TradingDeskEngine {
 
       const prevClose = ticker.price;
       const last = candles[candles.length - 1];
-      // Slight mean-reverting trending random walk so signals form realistic setups
       const mom = (prevClose - candles[Math.max(0, candles.length - 8)].close) / prevClose;
       const wave = Math.sin(now / 42_000 + def.basePrice) * def.volScale * 0.22;
       const step = wave + mom * 0.08 + (Math.random() - 0.5) * def.volScale * 0.85;
@@ -472,14 +488,15 @@ export class TradingDeskEngine {
 
     if (this.dataSource === 'market-sim') {
       this.advanceSimulatedMarket();
-    } else {
-      // Micro-update active candle with slight realistic interpolation between 12s REST polls only if stagnant? No, keep live OKX price untouched!
     }
 
     await this.updateOpenPositions();
     this.recordEquityPoint();
 
-    const scanDue = this.running && !this.isScanning && now - this.lastScanAt >= Math.max(3000, this.risk.scanIntervalSec * 1000);
+    const scanDue =
+      this.running &&
+      !this.isScanning &&
+      now - this.lastScanAt >= Math.max(3000, this.risk.scanIntervalSec * 1000);
     if (scanDue) {
       void this.runAiScanCycle();
     }
@@ -519,9 +536,9 @@ export class TradingDeskEngine {
       this.equityCurve.shift();
     }
   }
+
   private async updateOpenPositions(): Promise<void> {
-    
-const dd = this.getCurrentDrawdownPct();
+    const dd = this.getCurrentDrawdownPct();
     if (dd >= this.risk.maxDailyDrawdownPct && this.positions.length > 0) {
       this.circuitBreakerActive = true;
       this.running = false;
@@ -537,7 +554,7 @@ const dd = this.getCurrentDrawdownPct();
       }
       void sendTelegramAlert(
         this.telegramCreds,
-        `<b>OKX AI Trading Desk - CIRCUIT BREAKER</b><br>Drawdown reached ${dd.toFixed(2)}% (limit ${this.risk.maxDailyDrawdownPct.toFixed(1)}%).`,
+        `<b>OKX AI Trading Desk - CIRCUIT BREAKER</b>\nDrawdown reached ${dd.toFixed(2)}% (limit ${this.risk.maxDailyDrawdownPct.toFixed(1)}%).`
       );
       return;
     }
@@ -559,9 +576,13 @@ const dd = this.getCurrentDrawdownPct();
       if (pos.side === 'LONG') {
         if (pos.markPrice > pos.highestPrice) {
           pos.highestPrice = pos.markPrice;
-          if (this.risk.trailingStopEnabled && rawRet * 100 >= this.risk.trailingStopPct * 1.1) {
-            const trailedSl = pos.highestPrice * (1 - pos.trailingStopPct / 100);
-            if (trailedSl > pos.stopLossPrice) pos.stopLossPrice = trailedSl;
+          if (this.risk.trailingStopEnabled) {
+            pos.stopLossPrice = computeFeeSafeTrailingStop(
+              'LONG',
+              pos.entryPrice,
+              pos.highestPrice,
+              pos.stopLossPrice
+            );
           }
         }
         if (pos.markPrice >= pos.takeProfitPrice) {
@@ -575,9 +596,13 @@ const dd = this.getCurrentDrawdownPct();
       } else {
         if (pos.markPrice < pos.lowestPrice) {
           pos.lowestPrice = pos.markPrice;
-          if (this.risk.trailingStopEnabled && rawRet * 100 >= this.risk.trailingStopPct * 1.1) {
-            const trailedSl = pos.lowestPrice * (1 + pos.trailingStopPct / 100);
-            if (trailedSl < pos.stopLossPrice) pos.stopLossPrice = trailedSl;
+          if (this.risk.trailingStopEnabled) {
+            pos.stopLossPrice = computeFeeSafeTrailingStop(
+              'SHORT',
+              pos.entryPrice,
+              pos.lowestPrice,
+              pos.stopLossPrice
+            );
           }
         }
         if (pos.markPrice <= pos.takeProfitPrice) {
@@ -609,7 +634,8 @@ const dd = this.getCurrentDrawdownPct();
     this.scansCount += 1;
 
     try {
-      const enabled = this.risk.enabledPairs.length > 0 ? this.risk.enabledPairs : WATCH_PAIRS.map((p) => p.instId);
+      const enabled =
+        this.risk.enabledPairs.length > 0 ? this.risk.enabledPairs : WATCH_PAIRS.map((p) => p.instId);
       const instId =
         forcedInstId && this.tickers.has(forcedInstId)
           ? forcedInstId
@@ -620,76 +646,180 @@ const dd = this.getCurrentDrawdownPct();
       if (!ticker || !candles || candles.length < 15) return;
 
       const tech = computeTechnicals(candles);
-      this.pushFeed({
-      type: 'AI',
-      instId,
-      symbol: ticker.symbol,
-      title: `Scan complete (${ticker.symbol})`,
-      detail: `RSI ${tech.rsi14.toFixed(0)} · Regime ${tech.trendBias ?? 'check'} · Conf ${Math.round((tech.confidence ?? 0.62) * 100)}%`,
-      source: 'Orb Scan',
-    });
       const openPos = this.positions.find((p) => p.instId === instId);
       const dd = this.getCurrentDrawdownPct();
       const equity = this.getTotalEquity();
       const wins = this.trades.filter((t) => t.win).length;
       const winRatePct = this.trades.length > 0 ? (wins / this.trades.length) * 100 : 0;
 
-      const shouldUseGemini =
-        hasGeminiApiKey() &&
+      const shouldUseAi =
+        hasGroqApiKey() &&
         (this.risk.engineMode === 'gemini-only' ||
-          (this.risk.engineMode === 'hybrid-ai' && Date.now() - this.lastGeminiCallAt >= 300_000));
+          (this.risk.engineMode === 'hybrid-ai' &&
+            (Boolean(forcedInstId) || Date.now() - this.lastGeminiCallAt >= 30_000)));
+
       let decision;
-      if (shouldUseGemini) { // AI PATH: Only runs when AI is enabled and cooldown passed
-      this.lastGeminiCallAt = Date.now(); // TIMER: Records when the last AI call happened
-      const recent = this.trades // HISTORY: Takes the last 5 closed trades for context
-        .slice(0, 5)
-        .map((t) => `${t.symbol} ${t.side} ${t.pnlUsd >= 0 ? '+' : ''}${t.pnlUsd.toFixed(2)}`)
-        .join(', ');
-      decision = await evaluateWithGeminiBrain({ // ASK AI: Sends market data to get a buy/sell/skip decision
-        instId,
-        tech,
-        spreadBps: ticker.spreadBps,
-        drawdownPct: dd,
-        maxDrawdownPct: this.risk.maxDailyDrawdownPct,
-        equity,
-        winRatePct,
-        recentTradesSummary: recent || 'No closed trades yet',
-        hasOpenPosition: Boolean(openPos),
-        allowShorts: this.risk.allowShorts,
-        baseSlPct: this.risk.stopLossPct,
-        baseTpPct: this.risk.takeProfitPct,
-      });
-      if (decision.error) { // ERROR CHECK: If AI failed, save error and note fallback
-        this.geminiLastError = decision.error;
-        this.pushFeed({
-          type: 'AI',
+      if (shouldUseAi) {
+        this.lastGeminiCallAt = Date.now();
+        const recent = this.trades
+          .slice(0, 5)
+          .map((t) => `${t.symbol} ${t.side} ${t.pnlUsd >= 0 ? '+' : ''}${t.pnlUsd.toFixed(2)}`)
+          .join(', ');
+        decision = await evaluateWithGeminiBrain({
           instId,
-          symbol: ticker.symbol,
-          title: 'Gemini AI Error',
-          detail: `${decision.error} — Quant Engine fallback applied.`,
-          source: 'Quant Engine',
+          tech,
+          spreadBps: ticker.spreadBps,
+          drawdownPct: dd,
+          maxDrawdownPct: this.risk.maxDailyDrawdownPct,
+          equity,
+          winRatePct,
+          recentTradesSummary: recent || 'No closed trades yet',
+          hasOpenPosition: Boolean(openPos),
+          allowShorts: this.risk.allowShorts,
+          baseSlPct: this.risk.stopLossPct,
+          baseTpPct: this.risk.takeProfitPct,
+        });
+        if (decision.error) {
+          this.geminiLastError = decision.error;
+          this.pushFeed({
+            type: 'AI',
+            instId,
+            symbol: ticker.symbol,
+            title: 'Groq AI Error',
+            detail: `${decision.error} — Quant Engine fallback applied.`,
+            source: 'Quant Engine',
+          });
+        } else {
+          this.geminiLastError = null;
+        }
+      } else {
+        decision = evaluateQuantDecision({
+          instId,
+          tech,
+          spreadBps: ticker.spreadBps,
+          drawdownPct: dd,
+          maxDrawdownPct: this.risk.maxDailyDrawdownPct,
+          hasOpenPosition: Boolean(openPos),
+          allowShorts: this.risk.allowShorts,
+          baseSlPct: this.risk.stopLossPct,
+          baseTpPct: this.risk.takeProfitPct,
         });
       }
-    } else { // FALLBACK PATH: Skips AI and uses basic math rules (often where repeated 62% comes from)
-      decision = evaluateQuantDecision({ // MATH ENGINE: Backup decision when AI is not used
-        instId,
-        tech,
-        spreadBps: ticker.spreadBps,
-        drawdownPct: dd,
-        maxDrawdownPct: this.risk.maxDailyDrawdownPct,
-        equity,
-        winRatePct,
-        hasOpenPosition: Boolean(openPos),
-        allowShorts: this.risk.allowShorts,
-        baseSlPct: this.risk.stopLossPct,
-        baseTpPct: this.risk.takeProfitPct,
-      });
-    }
 
-  } finally {
-    this.isScanning = false;
-    this.emit();
-  }
+      const now = Date.now();
+      const voteMap = new Map(decision.agentVotes.map((v) => [v.id, v]));
+      this.agents = this.agents.map((ag) => {
+        const vote = voteMap.get(ag.id);
+        if (!vote) return ag;
+        return {
+          ...ag,
+          signal: vote.signal,
+          confidence: vote.confidence,
+          score: vote.score,
+          note: vote.note,
+          active: vote.signal !== 'SKIP',
+          lastFiredAt: vote.signal !== 'SKIP' ? now : ag.lastFiredAt,
+        };
+      });
+
+      this.activeDecision = {
+        action: decision.action,
+        instId,
+        symbol: ticker.symbol,
+        confidence: decision.confidence,
+        reason: decision.reason,
+        source: decision.source,
+        price: ticker.price,
+        timestamp: now,
+      };
+
+      this.scanner = {
+        instId,
+        symbol: ticker.symbol,
+        regime: tech.regime,
+        score: Math.round(decision.confidence),
+        rsi14: Number(tech.rsi14.toFixed(1)),
+        emaFast: Number(tech.ema9.toFixed(4)),
+        emaSlow: Number(tech.ema21.toFixed(4)),
+        macdHist: Number(tech.macdHist.toFixed(6)),
+        atrPct: Number(tech.atrPct.toFixed(2)),
+        volumeRatio: Number(tech.volumeRatio.toFixed(2)),
+        spreadBps: Number(ticker.spreadBps.toFixed(1)),
+        recommendation: decision.action,
+        confidence: decision.confidence,
+        rationale: decision.reason,
+        source: decision.source,
+        evaluatedAt: now,
+      };
+
+      this.pushFeed({
+        type: 'AI',
+        instId,
+        symbol: ticker.symbol,
+        price: ticker.price,
+        title: `${decision.action} ${ticker.symbol} (${decision.confidence}%)`,
+        detail: `RSI ${tech.rsi14.toFixed(0)} · ${tech.regime} · ${decision.reason}`,
+        source: decision.source,
+        confidence: decision.confidence,
+      });
+
+      if (!this.running || this.circuitBreakerActive) return;
+
+      if (openPos) {
+        const oppositeSignal =
+          (openPos.side === 'LONG' && decision.action === 'SELL') ||
+          (openPos.side === 'SHORT' && decision.action === 'BUY');
+        if (oppositeSignal && decision.confidence >= this.risk.minConfidence) {
+          await this.closePosition(openPos.id, 'AI_EXIT');
+        }
+        return;
+      }
+
+      if (decision.action === 'BUY' || decision.action === 'SELL') {
+        const side: PositionSide = decision.action === 'BUY' ? 'LONG' : 'SHORT';
+        if (side === 'SHORT' && !this.risk.allowShorts) return;
+        if (Date.now() < this.cooldownUntil) return;
+        if (this.positions.length >= this.risk.maxOpenPositions) return;
+        if (this.getTradesInLastMinute() >= this.risk.tradesPerMinute) return;
+        if (decision.confidence < this.risk.minConfidence) return;
+
+        const btcChangePct = this.tickers.get('BTC-USDT')?.changePct24h ?? 0;
+        const ethChangePct = this.tickers.get('ETH-USDT')?.changePct24h ?? 0;
+        const guard = shouldBlockEntry({
+          side,
+          rsi: tech.rsi14,
+          spreadBps: ticker.spreadBps,
+          btcChangePct,
+          ethChangePct,
+          isMemeOrHighBeta: HIGH_BETA_PAIRS.has(instId),
+        });
+        if (guard.blocked) {
+          this.pushFeed({
+            type: 'RISK',
+            instId,
+            symbol: ticker.symbol,
+            title: `Entry Blocked (${ticker.symbol})`,
+            detail: guard.reason,
+            source: 'Risk Guard',
+          });
+          return;
+        }
+
+        await this.openPosition({
+          instId,
+          side,
+          stopLossPct: decision.stopLossPct,
+          takeProfitPct: decision.takeProfitPct,
+          riskMultiplier: decision.riskMultiplier,
+          confidence: decision.confidence,
+          reason: decision.reason,
+          source: decision.source,
+        });
+      }
+    } finally {
+      this.isScanning = false;
+      this.emit();
+    }
   }
 
   public async openPosition(params: {
@@ -716,11 +846,13 @@ const dd = this.getCurrentDrawdownPct();
     const tpPct = Math.max(0.5, params.takeProfitPct ?? this.risk.takeProfitPct);
     const mult = params.riskMultiplier ?? 1;
 
-    // Risk-based position sizing: Risk USD = equity * riskPerTradePct%
     const riskUsd = equity * (this.risk.riskPerTradePct / 100) * mult;
     const rawNotional = riskUsd / (slPct / 100);
     const maxNotional = equity * (this.risk.maxPositionPct / 100) * this.risk.leverage;
-    const sizeUsd = Math.max(10, Math.min(rawNotional, maxNotional, this.cashBalance * 0.92 * this.risk.leverage));
+    const sizeUsd = Math.max(
+      10,
+      Math.min(rawNotional, maxNotional, this.cashBalance * 0.92 * this.risk.leverage)
+    );
     const marginUsd = sizeUsd / this.risk.leverage;
 
     if (marginUsd <= 1 || marginUsd > this.cashBalance) {
@@ -733,7 +865,10 @@ const dd = this.getCurrentDrawdownPct();
         return { ok: false, message: 'OKX API credentials are required for live/demo order routing.' };
       }
       if (params.side === 'SHORT') {
-        return { ok: false, message: 'OKX spot cash mode supports LONG entries only. Switch to Paper mode for shorts.' };
+        return {
+          ok: false,
+          message: 'OKX spot cash mode supports LONG entries only. Switch to Paper mode for shorts.',
+        };
       }
       const orderRes = await placeOkxSpotMarketOrder({
         creds: {
@@ -761,7 +896,7 @@ const dd = this.getCurrentDrawdownPct();
 
     const slippage = this.risk.executionMode === 'paper' ? 0.00025 : 0;
     const entryPrice = params.side === 'LONG' ? ticker.price * (1 + slippage) : ticker.price * (1 - slippage);
-    const feeUsd = sizeUsd * 0.0006; // 6 bps taker fee simulation
+    const feeUsd = sizeUsd * 0.0006;
     this.cashBalance = Math.max(0, this.cashBalance - marginUsd - feeUsd);
 
     const stopLossPrice =
@@ -788,7 +923,7 @@ const dd = this.getCurrentDrawdownPct();
       unrealizedPnl: -feeUsd,
       unrealizedPnlPct: (-feeUsd / marginUsd) * 100,
       openedAt: Date.now(),
-      confidence: params.confidence ?? 80, // MANUAL ENTRY: Uses your scan/trade confidence, or 80 if none was passed
+      confidence: params.confidence ?? 80,
       reason: params.reason ?? 'Manual trading desk execution',
       source: params.source ?? 'Manual',
       orderId,
@@ -809,7 +944,6 @@ const dd = this.getCurrentDrawdownPct();
       confidence: position.confidence,
     });
 
-    // Fire Telegram alert asynchronously
     if (this.telegramCreds.botToken && this.telegramCreds.chatId) {
       const msg = formatTradeOpenMessage({
         mode: this.risk.executionMode,
@@ -1128,7 +1262,10 @@ const dd = this.getCurrentDrawdownPct();
     this.pushFeed({
       type: 'SYSTEM',
       title: res.ok ? 'OKX API Verified' : 'OKX API Check Failed',
-      detail: res.ok && res.balanceUsd !== undefined ? `${res.message} Balance: $${res.balanceUsd.toFixed(2)}` : res.message,
+      detail:
+        res.ok && res.balanceUsd !== undefined
+          ? `${res.message} Balance: $${res.balanceUsd.toFixed(2)}`
+          : res.message,
     });
     this.emit();
     return res;
@@ -1190,7 +1327,6 @@ const dd = this.getCurrentDrawdownPct();
     const avgLossUsd = losses.length > 0 ? grossLosses / losses.length : 0;
     const expectancyUsd = this.trades.length > 0 ? (grossWins - grossLosses) / this.trades.length : 0;
 
-    // Simple Sharpe estimate from trade returns
     let sharpeEstimate = 0;
     if (this.trades.length >= 2) {
       const rets = this.trades.map((t) => t.pnlPct);
@@ -1253,7 +1389,7 @@ const dd = this.getCurrentDrawdownPct();
         telegramSource: this.telegramCreds.source,
         telegramChatMasked: maskSecret(this.telegramCreds.chatId, 4),
         telegramLastStatus: this.telegramLastStatus,
-        geminiConfigured: hasGeminiApiKey(),
+        geminiConfigured: hasGroqApiKey(),
         geminiLastError: this.geminiLastError,
       },
       tickers: WATCH_PAIRS.map((p) => this.tickers.get(p.instId)!).filter(Boolean),
