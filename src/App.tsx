@@ -29,6 +29,7 @@ export default function App() {
   const [drawerTab, setDrawerTab] = useState<'risk' | 'okx' | 'telegram'>('risk');
   const [actionToast, setActionToast] = useState<{ ok: boolean; msg: string } | null>(null);
   const [scanning, setScanning] = useState(false);
+  const [formulaIdx, setFormulaIdx] = useState(0);
 
   const showToast = useCallback((ok: boolean, msg: string) => {
     setActionToast({ ok, msg });
@@ -37,7 +38,13 @@ export default function App() {
     }, 3400);
   }, []);
 
-  // Subscribe to real-time SSE stream with initial fetch fallback
+  useEffect(() => {
+    const id = setInterval(() => {
+      setFormulaIdx((i) => (i + 1) % 3);
+    }, 5000);
+    return () => clearInterval(id);
+  }, []);
+
   useEffect(() => {
     let active = true;
     fetch('https://okx-ai-trader-pro.onrender.com/api/state')
@@ -64,9 +71,7 @@ export default function App() {
         // Ignore malformed SSE packet
       }
     };
-    source.onerror = () => {
-      // Allow browser EventSource to reconnect silently
-    };
+    source.onerror = () => {};
 
     return () => {
       active = false;
@@ -87,28 +92,35 @@ export default function App() {
   };
 
   const handleScanNow = async (instId?: string) => {
-  const w = window as any; const now = Date.now(); if (scanning || w.__scanLock || now - (w.__lastScanAt || 0) < 1500) return; w.__scanLock = true; w.__lastScanAt = now;
-  setScanning(true);
-  try {
-    const res = await fetch('https://okx-ai-trader-pro.onrender.com/api/bot/scan', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(instId ? { instId } : {}),
-    });
-    const json = (await res.json().catch(() => null)) as
-      | { ok?: boolean; error?: string; message?: string }
-      | null;
-    if (!res.ok || json?.ok === false) {
-      showToast(false, json?.error || `AI evaluation failed (${res.status}).`);
-      return;
+    const w = window as any;
+    const now = Date.now();
+    if (scanning || w.__scanLock || now - (w.__lastScanAt || 0) < 1500) return;
+    w.__scanLock = true;
+    w.__lastScanAt = now;
+    setScanning(true);
+    try {
+      const res = await fetch('https://okx-ai-trader-pro.onrender.com/api/bot/scan', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(instId ? { instId } : {}),
+      });
+      const json = (await res.json().catch(() => null)) as
+        | { ok?: boolean; error?: string; message?: string }
+        | null;
+      if (!res.ok || json?.ok === false) {
+        showToast(false, json?.error || `AI evaluation failed (${res.status}).`);
+        return;
+      }
+      showToast(true, json?.message || `Scan completed for ${instId || 'active pair'}.`);
+    } catch (err) {
+      showToast(false, err instanceof Error ? err.message : 'Network error during scan.');
+    } finally {
+      setTimeout(() => {
+        (window as any).__scanLock = false;
+        setScanning(false);
+      }, 1500);
     }
-    showToast(true, json?.message || `Scan completed for ${instId || 'active pair'}.`);
-  } catch (err) {
-    showToast(false, err instanceof Error ? err.message : 'Network error during scan.');
-  } finally {
-    setTimeout(() => { (window as any).__scanLock = false; setScanning(false); }, 1500);
-  }
-};
+  };
 
   const handleSelectPair = async (instId: string) => {
     await fetch('https://okx-ai-trader-pro.onrender.com/api/pair/select', {
@@ -250,12 +262,14 @@ export default function App() {
 
   if (!state) {
     return (
-      <div className="min-h-screen bg-[#F6F8F7] flex items-center justify-center p-6">
+      <div className="min-h-screen bg-[#05070B] astra-grid-bg flex items-center justify-center p-6">
         <div className="flex flex-col items-center gap-3 text-center">
-          <BotAvatar size={52} running />
-          <h1 className="text-lg font-bold text-[#0C1210]">OKX AI Bot Trading Desk</h1>
-          <p className="text-xs font-mono text-[#5F7069]">
-            {connError || 'Connecting to live OKX market feed and 16-agent AI brain...'}
+          <BotAvatar size={56} running />
+          <h1 className="text-lg font-extrabold tracking-tight text-[#E6EDF5] font-mono">
+            OKX ASTRA <span className="text-[#22D3EE]">AI QUANT</span>
+          </h1>
+          <p className="text-xs font-mono text-[#7C8EA6]">
+            {connError || 'Syncing live OKX v5 orderflow & 16-agent chroma swarm...'}
           </p>
         </div>
       </div>
@@ -267,93 +281,110 @@ export default function App() {
   const totalDelta = stats.totalEquity - stats.startingCapital;
   const returnPositive = totalDelta >= 0;
 
-  const actionButtonStyle =
-    activeDecision.action === 'BUY'
-      ? 'bg-[#0EA96B] hover:bg-[#098553] text-white'
-      : activeDecision.action === 'SELL'
-        ? 'bg-[#E11D48] hover:bg-[#BE123C] text-white'
-        : 'bg-[#F59E0B] hover:bg-[#D97706] text-white';
+  const pProb = Math.min(0.99, Math.max(0.01, activeDecision.confidence / 100));
+  const shannonEntropy = -(pProb * Math.log2(pProb) + (1 - pProb) * Math.log2(1 - pProb));
+  const formulas = [
+    {
+      label: 'BINARY ENTROPY',
+      eq: 'H₂(q) = −q log₂ q − (1−q) log₂(1−q)',
+      val: shannonEntropy.toFixed(3),
+    },
+    {
+      label: 'CONCENTRATION',
+      eq: 's = sgn(I) · [1 − H₂(q)]',
+      val: `${activeDecision.action === 'SELL' ? '-' : '+'}${(1 - shannonEntropy).toFixed(3)}`,
+    },
+    {
+      label: 'PROFIT LAMBDA',
+      eq: 'Λ = PF · (WinRate / 100)',
+      val: (stats.profitFactor * (stats.winRatePct / 100)).toFixed(3),
+    },
+  ];
+  const activeFormula = formulas[formulaIdx % formulas.length];
 
-  const actionButtonLabel =
+  const dirLabel =
     activeDecision.action === 'BUY'
-      ? 'BUY'
+      ? 'UP'
       : activeDecision.action === 'SELL'
-        ? 'SELL'
+        ? 'DOWN'
         : 'SCAN';
 
+  const dirBtnClass =
+    activeDecision.action === 'BUY'
+      ? 'bg-[#10B981]/20 hover:bg-[#10B981]/30 border-[#10B981]/60 text-[#34D399]'
+      : activeDecision.action === 'SELL'
+        ? 'bg-[#F43F5E]/20 hover:bg-[#F43F5E]/30 border-[#F43F5E]/60 text-[#FB7185]'
+        : 'bg-[#22D3EE]/15 hover:bg-[#22D3EE]/25 border-[#22D3EE]/50 text-[#22D3EE]';
+
   return (
-    <div className="min-h-screen bg-[#F6F8F7] text-[#0C1210] flex flex-col">
-      {/* TOP BAR — Faithfully matching reference video layout */}
-      <header className="sticky top-0 z-30 bg-white border-b border-[#E2E8E4] px-4 lg:px-6 py-2.5">
-        <div className="max-w-[1440px] mx-auto flex flex-wrap items-center justify-between gap-4">
-          {/* Left: Bot Avatar + Brand Title + Quiet Metadata Line */}
+    <div className="min-h-screen bg-[#05070B] astra-grid-bg text-[#E6EDF5] flex flex-col">
+      <header className="sticky top-0 z-30 bg-[#060910]/95 backdrop-blur-md border-b border-[#1A2536] px-3 lg:px-6 py-2.5">
+        <div className="max-w-[1440px] mx-auto flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
             <BotAvatar mood={activeDecision.action} size={38} running={state.running} />
             <div className="min-w-0">
-              <div className="flex items-baseline gap-2 whitespace-nowrap">
-                <h1 className="text-[18px] lg:text-[20px] font-extrabold tracking-tight text-[#0C1210]">
-                  OKX Bot <span className="text-[#0EA96B]">Trading Desk</span>
+              <div className="flex items-center gap-2 whitespace-nowrap">
+                <h1 className="text-[17px] lg:text-[19px] font-extrabold tracking-tight text-[#E6EDF5] font-mono">
+                  OKX <span className="text-[#22D3EE]">Astra</span>
                 </h1>
+                <span className="px-1.5 py-0.5 rounded text-[9.5px] font-mono font-bold bg-[#22D3EE]/15 text-[#22D3EE] border border-[#22D3EE]/30">
+                  {selectedTicker?.instId ?? state.selectedInstId}
+                </span>
               </div>
-              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10.5px] font-mono text-[#5F7069] tabular-nums">
-                <span className={state.running ? 'text-[#0EA96B] font-semibold' : 'text-[#D97706] font-semibold'}>
-                  {state.running ? 'running' : 'paused'} {formatDuration(stats.uptimeSec)}
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] font-mono text-[#7C8EA6] tabular-nums">
+                <span className={state.running ? 'text-[#10B981] font-bold' : 'text-[#F59E0B] font-bold'}>
+                  ● {state.running ? 'RUN' : 'PAUSE'} {formatDuration(stats.uptimeSec)}
                 </span>
-                <span aria-hidden="true">·</span>
-                <span>{risk.tradesPerMinute} trades/min</span>
-                <span aria-hidden="true">·</span>
-                <span>
-                  {risk.executionMode === 'paper'
-                    ? 'PAPER'
-                    : risk.executionMode === 'okx-demo'
-                      ? 'OKX DEMO'
-                      : 'OKX LIVE'}
+                <span>·</span>
+                <span>{risk.executionMode.toUpperCase()}</span>
+                <span>·</span>
+                <span>{state.dataSource === 'okx-live' ? 'OKX v5' : 'SIM'}</span>
+                <span>·</span>
+                <span className={credentials.geminiConfigured ? 'text-[#A855F7]' : ''}>
+                  {credentials.geminiConfigured ? 'GROQ AI' : 'QUANT'}
                 </span>
-                <span aria-hidden="true">·</span>
-                <span>{state.dataSource === 'okx-live' ? 'OKX v5 Feed' : 'Market Sim'}</span>
-                <span aria-hidden="true">·</span>
-                <span>TG {credentials.telegramConfigured ? 'On' : 'Off'}</span>
+                <span>·</span>
+                <span>TG {credentials.telegramConfigured ? 'ON' : 'OFF'}</span>
               </div>
             </div>
           </div>
 
-          {/* Right: Giant Equity Counter + Clean Action Buttons */}
-          <div className="flex items-center gap-4 lg:gap-6">
+          <div className="flex items-center gap-3 lg:gap-5">
             <div className="text-right font-mono tabular-nums">
-              <div className="text-[24px] lg:text-[28px] leading-none font-bold tracking-tight text-[#0C1210]">
+              <div className="text-[22px] lg:text-[26px] leading-none font-extrabold tracking-tight text-[#E6EDF5]">
                 {formatUsd(stats.totalEquity)}
               </div>
-              <div className="mt-1 flex items-center justify-end gap-2 text-[10.5px] text-[#5F7069]">
-                <span className={returnPositive ? 'text-[#0EA96B] font-semibold' : 'text-[#E11D48] font-semibold'}>
+              <div className="mt-1 flex items-center justify-end gap-2 text-[10px] text-[#7C8EA6]">
+                <span className={returnPositive ? 'text-[#10B981] font-bold' : 'text-[#F43F5E] font-bold'}>
                   {formatUsd(totalDelta, true)} ({returnPositive ? '+' : ''}
                   {stats.totalReturnPct.toFixed(2)}%)
                 </span>
-                <span aria-hidden="true">·</span>
-                <span>Win {stats.winRatePct.toFixed(0)}%</span>
-                <span aria-hidden="true">·</span>
-                <span>DD -{stats.maxDrawdownPct.toFixed(2)}%</span>
+                <span>·</span>
+                <span>WIN {stats.winRatePct.toFixed(0)}%</span>
+                <span>·</span>
+                <span className="text-[#F43F5E]">DD -{stats.maxDrawdownPct.toFixed(2)}%</span>
               </div>
             </div>
 
             <div className="flex items-center gap-1.5">
               <button
                 onClick={handleToggleRunning}
-                className={`px-3 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                className={`px-3 py-2 rounded-lg text-xs font-mono font-bold flex items-center gap-1.5 border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   state.running
-                    ? 'bg-[#0C1210] hover:bg-[#1F2C27] text-white'
-                    : 'bg-[#0EA96B] hover:bg-[#098553] text-white'
+                    ? 'bg-[#0E1520] hover:bg-[#162030] border-[#29384E] text-[#E6EDF5]'
+                    : 'bg-[#10B981] hover:bg-[#059669] border-[#10B981] text-[#04100C]'
                 }`}
               >
                 {state.running ? <Pause size={13} /> : <Play size={13} />}
-                {state.running ? 'Pause' : 'Start'}
+                {state.running ? 'PAUSE' : 'START'}
               </button>
               <button
                 onClick={() => openDrawer('okx')}
                 title="OKX API Credentials"
-                className={`p-2 rounded-lg border text-xs font-semibold transition-colors cursor-pointer ${
+                className={`p-2 rounded-lg border text-xs transition-colors cursor-pointer ${
                   credentials.okxConfigured
-                    ? 'bg-[#ECFDF5] border-[#A7F3D0] text-[#0EA96B]'
-                    : 'bg-white border-[#DCE5E0] text-[#5F7069] hover:text-[#0C1210]'
+                    ? 'bg-[#10B981]/15 border-[#10B981]/40 text-[#10B981]'
+                    : 'bg-[#0B111B] border-[#1A2536] text-[#7C8EA6] hover:text-[#E6EDF5]'
                 }`}
               >
                 <KeyRound size={15} />
@@ -361,10 +392,10 @@ export default function App() {
               <button
                 onClick={() => openDrawer('telegram')}
                 title="Telegram Alerts"
-                className={`p-2 rounded-lg border text-xs font-semibold transition-colors cursor-pointer ${
+                className={`p-2 rounded-lg border text-xs transition-colors cursor-pointer ${
                   credentials.telegramConfigured
-                    ? 'bg-[#ECFDF5] border-[#A7F3D0] text-[#0EA96B]'
-                    : 'bg-white border-[#DCE5E0] text-[#5F7069] hover:text-[#0C1210]'
+                    ? 'bg-[#22D3EE]/15 border-[#22D3EE]/40 text-[#22D3EE]'
+                    : 'bg-[#0B111B] border-[#1A2536] text-[#7C8EA6] hover:text-[#E6EDF5]'
                 }`}
               >
                 <Send size={15} />
@@ -372,7 +403,7 @@ export default function App() {
               <button
                 onClick={() => openDrawer('risk')}
                 title="Risk Management & Strategy"
-                className="p-2 rounded-lg border border-[#DCE5E0] bg-white text-[#5F7069] hover:text-[#0C1210] transition-colors cursor-pointer"
+                className="p-2 rounded-lg border border-[#1A2536] bg-[#0B111B] text-[#7C8EA6] hover:text-[#22D3EE] transition-colors cursor-pointer"
               >
                 <SlidersHorizontal size={15} />
               </button>
@@ -381,85 +412,77 @@ export default function App() {
         </div>
       </header>
 
-      {/* Main Toast Notice */}
       {actionToast && (
         <div
-          className={`fixed bottom-4 right-4 z-40 px-4 py-2.5 rounded-lg text-xs font-semibold shadow-lg border animate-feed-in ${
+          className={`fixed bottom-4 right-4 z-40 px-4 py-2.5 rounded-lg text-xs font-mono font-semibold shadow-2xl border animate-feed-in ${
             actionToast.ok
-              ? 'bg-white text-[#065F46] border-[#A7F3D0]'
-              : 'bg-white text-[#9F1239] border-[#FECDD3]'
+              ? 'bg-[#091512] text-[#34D399] border-[#10B981]/50'
+              : 'bg-[#180A10] text-[#FB7185] border-[#F43F5E]/50'
           }`}
         >
           {actionToast.msg}
         </div>
       )}
 
-      {/* MAIN DESK CANVAS */}
-      <main className="flex-1 w-full max-w-[1440px] mx-auto px-4 lg:px-6 py-3 flex flex-col gap-3">
-        {/* UPPER ARENA: AGENT SWARM (Left Stats · Center Orbital AI Brain · Right Execution & Active Position) */}
-        <section className="bg-white border border-[#E2E8E4] rounded-xl overflow-hidden">
-          {/* Upper Panel Subheader */}
-          <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 border-b border-[#EBF0EC] text-[10.5px] font-mono text-[#5F7069]">
+      <main className="flex-1 w-full max-w-[1440px] mx-auto px-3 lg:px-6 py-3 flex flex-col gap-3">
+        <section className="astra-card rounded-xl overflow-hidden">
+          <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 border-b border-[#182232] bg-[#070B12] text-[10.5px] font-mono text-[#7C8EA6]">
             <div className="flex items-center gap-2">
-              <span className="font-bold text-[#0C1210] tracking-wide">AI BRAIN SWARM</span>
-              <span aria-hidden="true">·</span>
+              <span className="font-bold text-[#22D3EE] tracking-wider">ASTRA BRAIN SWARM</span>
+              <span>·</span>
               <span>{state.agents.length} AGENTS</span>
-              <span aria-hidden="true">·</span>
-              <span>64 SENSORS</span>
-              <span aria-hidden="true">·</span>
-              <span className="text-[#0C1210] font-semibold">{formatUsd(stats.cashBalance)} AVAIL</span>
+              <span>·</span>
+              <span className="text-[#10B981] font-bold">{formatUsd(stats.cashBalance)} AVAIL</span>
             </div>
             <div className="flex items-center gap-2 tabular-nums">
               <span>
-                {stats.tradesThisMinute}/{risk.tradesPerMinute} trades this min
+                {stats.tradesThisMinute}/{risk.tradesPerMinute} TRADES/MIN
               </span>
-              <span aria-hidden="true">·</span>
-              <span>{credentials.geminiConfigured ? 'Gemini AI Ready' : 'Quant Mode'}</span>
+              <span>·</span>
+              <span>{credentials.geminiConfigured ? 'Groq AI Ready' : 'Quant Mode'}</span>
               <button
                 onClick={() => handleScanNow(state.selectedInstId)}
                 disabled={scanning}
-                className="ml-1 inline-flex items-center gap-1 text-[#0EA96B] hover:text-[#098553] font-semibold cursor-pointer disabled:opacity-50"
+                className="ml-1 inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#22D3EE]/15 text-[#22D3EE] hover:bg-[#22D3EE]/25 border border-[#22D3EE]/30 font-bold cursor-pointer disabled:opacity-50"
               >
-                <RefreshCw size={11} className={scanning ? 'animate-spin' : ''} />
-                Scan
+                <RefreshCw size={10} className={scanning ? 'animate-spin' : ''} />
+                SCAN
               </button>
             </div>
           </div>
 
-          {/* 3-Column Upper Arena Grid */}
           <div className="grid grid-cols-1 lg:grid-cols-12 items-stretch">
-            {/* LEFT TELEMETRY COLUMN (matching reference video) */}
-            <div className="lg:col-span-3 p-4 flex flex-col justify-between gap-4 border-b lg:border-b-0 lg:border-r border-[#EBF0EC]">
-              <div className="grid grid-cols-2 lg:grid-cols-1 gap-3 font-mono tabular-nums">
-                <div>
-                  <div className="text-[10px] text-[#7A8A83]">Scans</div>
-                  <div className="text-[22px] font-bold leading-tight text-[#0C1210]">
+            <div className="lg:col-span-3 p-4 flex flex-col justify-between gap-4 border-b lg:border-b-0 lg:border-r border-[#182232]">
+              <div className="grid grid-cols-2 gap-3 font-mono tabular-nums">
+                <div className="p-2.5 rounded-lg bg-[#060A11] border border-[#162030]">
+                  <div className="text-[9.5px] text-[#64748B]">SCANS</div>
+                  <div className="text-[20px] font-extrabold text-[#E6EDF5]">
                     {stats.scansCount.toLocaleString()}
                   </div>
                 </div>
-                <div>
-                  <div className="text-[10px] text-[#7A8A83]">Trades Executed</div>
-                  <div className="text-[22px] font-bold leading-tight text-[#0EA96B]">
+                <div className="p-2.5 rounded-lg bg-[#060A11] border border-[#162030]">
+                  <div className="text-[9.5px] text-[#64748B]">TRADES</div>
+                  <div className="text-[20px] font-extrabold text-[#10B981]">
                     {stats.totalTrades}
-                    <span className="ml-2 text-[11px] font-medium text-[#5F7069]">
-                      ({stats.wins}W / {stats.losses}L)
+                    <span className="ml-1 text-[10px] font-medium text-[#7C8EA6]">
+                      {stats.wins}W/{stats.losses}L
                     </span>
                   </div>
                 </div>
-                <div>
-                  <div className="text-[10px] text-[#7A8A83]">Open Positions</div>
-                  <div className="text-[22px] font-bold leading-tight text-[#6D28D9]">
+                <div className="p-2.5 rounded-lg bg-[#060A11] border border-[#162030]">
+                  <div className="text-[9.5px] text-[#64748B]">OPEN POS</div>
+                  <div className="text-[20px] font-extrabold text-[#A855F7]">
                     {state.positions.length}
-                    <span className="ml-2 text-[11px] font-medium text-[#5F7069]">
-                      / {risk.maxOpenPositions} max
+                    <span className="ml-1 text-[10px] font-medium text-[#7C8EA6]">
+                      /{risk.maxOpenPositions}
                     </span>
                   </div>
                 </div>
-                <div>
-                  <div className="text-[10px] text-[#7A8A83]">Realized P&L</div>
+                <div className="p-2.5 rounded-lg bg-[#060A11] border border-[#162030]">
+                  <div className="text-[9.5px] text-[#64748B]">REALIZED P&L</div>
                   <div
-                    className={`text-[22px] font-bold leading-tight ${
-                      stats.realizedPnl >= 0 ? 'text-[#0EA96B]' : 'text-[#E11D48]'
+                    className={`text-[18px] font-extrabold ${
+                      stats.realizedPnl >= 0 ? 'text-[#10B981]' : 'text-[#F43F5E]'
                     }`}
                   >
                     {formatUsd(stats.realizedPnl, true)}
@@ -467,109 +490,110 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Compact Market Regime / Scanner Card */}
-              <div className="p-3 rounded-lg bg-[#F6F8F7] border border-[#E2E8E4] space-y-1.5 font-mono text-[10.5px] tabular-nums">
-                <div className="flex items-center justify-between text-[#7A8A83]">
-                  <span>Regime ({scanner.symbol})</span>
-                  <span className="text-[#0C1210] font-semibold">{scanner.source}</span>
+              <div className="p-3 rounded-lg bg-[#060A11] border border-[#182232] space-y-2 font-mono text-[10.5px] tabular-nums">
+                <div className="flex items-center justify-between text-[#64748B]">
+                  <span>REGIME ({scanner.symbol})</span>
+                  <span className="text-[#22D3EE] font-bold">{scanner.source}</span>
                 </div>
-                <div className="text-[12px] font-bold text-[#0C1210]">{scanner.regime}</div>
-                <div className="flex items-center justify-between text-[#5F7069]">
+                <div className="text-[13px] font-bold text-[#E6EDF5]">{scanner.regime}</div>
+                <div className="flex items-center justify-between text-[#94A3B8]">
                   <span>RSI {scanner.rsi14}</span>
                   <span>ATR {scanner.atrPct}%</span>
-                  <span>Vol {scanner.volumeRatio}x</span>
+                  <span>VOL {scanner.volumeRatio}x</span>
                 </div>
-                <div className="w-full h-1.5 bg-[#DCE5E0] rounded-full overflow-hidden mt-1">
+                <div className="w-full h-1.5 bg-[#111A28] rounded-full overflow-hidden">
                   <div
                     className={`h-full transition-all duration-300 ${
                       scanner.recommendation === 'BUY'
-                        ? 'bg-[#0EA96B]'
+                        ? 'bg-[#10B981]'
                         : scanner.recommendation === 'SELL'
-                          ? 'bg-[#E11D48]'
-                          : 'bg-[#F59E0B]'
+                          ? 'bg-[#F43F5E]'
+                          : 'bg-[#22D3EE]'
                     }`}
                     style={{ width: `${Math.min(100, Math.max(12, scanner.confidence))}%` }}
                   />
                 </div>
-                <div className="flex items-center justify-between text-[10px] text-[#7A8A83]">
-                  <span>Confidence {scanner.confidence}%</span>
-                  <span>PF {stats.profitFactor.toFixed(2)}</span>
+                <div className="flex items-center justify-between text-[10px] text-[#64748B]">
+                  <span>CONF {scanner.confidence}%</span>
+                  <span>SPREAD {scanner.spreadBps} bps</span>
                 </div>
               </div>
             </div>
 
-            {/* CENTER AI BRAIN SWARM ORBITAL VISUALIZATION */}
-            <div className="lg:col-span-6 px-2 py-2 flex items-center justify-center bg-gradient-to-b from-white via-[#FBFDFC] to-white">
+            <div className="lg:col-span-6 bg-[#05080E]">
               <AiSwarmCanvas
                 agents={state.agents}
                 action={activeDecision.action}
                 confidence={activeDecision.confidence}
                 running={state.running}
                 symbol={activeDecision.symbol}
+                price={activeDecision.price}
+                regime={scanner.regime}
                 onScanNow={() => handleScanNow(state.selectedInstId)}
               />
             </div>
 
-            {/* RIGHT EXECUTION & POSITION COLUMN (matching reference video) */}
-            <div className="lg:col-span-3 p-4 flex flex-col justify-between gap-4 border-t lg:border-t-0 lg:border-l border-[#EBF0EC]">
+            <div className="lg:col-span-3 p-4 flex flex-col justify-between gap-4 border-t lg:border-t-0 lg:border-l border-[#182232]">
               <div className="space-y-3">
-                <div className="text-[10px] font-mono text-[#7A8A83]">AI Decision</div>
+                <div className="flex items-center justify-between text-[10px] font-mono text-[#64748B]">
+                  <span>AI DIRECTION</span>
+                  <span className="text-[#22D3EE]">{activeDecision.instId}</span>
+                </div>
+
                 <button
                   onClick={() => {
                     if (activeDecision.action === 'BUY') void handleManualTrade('LONG');
                     else if (activeDecision.action === 'SELL') void handleManualTrade('SHORT');
                     else void handleScanNow(state.selectedInstId);
                   }}
-                  className={`w-full py-3 rounded-lg text-sm font-extrabold tracking-wider transition-colors cursor-pointer ${actionButtonStyle}`}
+                  className={`w-full py-3 px-4 rounded-lg border flex items-center justify-between font-mono transition-colors cursor-pointer ${dirBtnClass}`}
                 >
-                  {actionButtonLabel}
+                  <span className="text-lg font-extrabold tracking-wider">{dirLabel}</span>
+                  <span className="text-lg font-extrabold tabular-nums">
+                    {activeDecision.confidence.toFixed(1)}%
+                  </span>
                 </button>
-                <div className="space-y-0.5">
-                  <div className="flex items-center justify-between font-mono text-xs tabular-nums">
-                    <span className="font-bold text-[#0C1210]">{activeDecision.instId}</span>
-                    <span className="text-[#5F7069]">{Math.round(activeDecision.confidence)}% conf</span>
-                  </div>
-                  <p className="text-[11px] text-[#5F7069] leading-snug line-clamp-2">
-                    {activeDecision.reason}
-                  </p>
-                </div>
 
-                {/* Manual Quick Execution Overrides */}
+                <p className="text-[11px] font-mono text-[#94A3B8] leading-snug line-clamp-2">
+                  {activeDecision.reason}
+                </p>
+
                 <div className="grid grid-cols-2 gap-2 pt-1">
                   <button
                     onClick={() => handleManualTrade('LONG')}
-                    className="py-1.5 rounded-md border border-[#A7F3D0] bg-[#ECFDF5] hover:bg-[#D1FAE5] text-[#065F46] text-[11px] font-bold transition-colors cursor-pointer"
+                    className="py-2 rounded-md border border-[#10B981]/50 bg-[#10B981]/15 hover:bg-[#10B981]/25 text-[#34D399] text-[11px] font-mono font-bold transition-colors cursor-pointer"
                   >
-                    Buy {selectedTicker?.symbol}
+                    BUY {selectedTicker?.symbol}
                   </button>
                   <button
                     onClick={() => handleManualTrade('SHORT')}
-                    className="py-1.5 rounded-md border border-[#FECDD3] bg-[#FFF1F2] hover:bg-[#FFE4E6] text-[#9F1239] text-[11px] font-bold transition-colors cursor-pointer"
+                    className="py-2 rounded-md border border-[#F43F5E]/50 bg-[#F43F5E]/15 hover:bg-[#F43F5E]/25 text-[#FB7185] text-[11px] font-mono font-bold transition-colors cursor-pointer"
                   >
-                    Short {selectedTicker?.symbol}
+                    SHORT {selectedTicker?.symbol}
                   </button>
                 </div>
               </div>
 
-              {/* Active Position Status Box (matching reference video's FLAT / HOLDING box) */}
-              <div className="p-3 rounded-lg bg-[#F6F8F7] border border-[#E2E8E4] font-mono text-[11px] tabular-nums">
-                <div className="flex items-center justify-between text-[10px] text-[#7A8A83] mb-1">
-                  <span>Position · {selectedTicker?.symbol}</span>
-                  <span>{risk.leverage}x · {risk.riskPerTradePct}% risk</span>
+              <div className="p-3 rounded-lg bg-[#060A11] border border-[#182232] font-mono text-[11px] tabular-nums">
+                <div className="flex items-center justify-between text-[10px] text-[#64748B] mb-1">
+                  <span>POS · {selectedTicker?.symbol}</span>
+                  <span className="text-[#22D3EE]">
+                    {risk.leverage}x · {risk.riskPerTradePct}% RISK
+                  </span>
                 </div>
                 {selectedPosition ? (
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between">
                       <span
                         className={`font-bold ${
-                          selectedPosition.side === 'LONG' ? 'text-[#0EA96B]' : 'text-[#E11D48]'
+                          selectedPosition.side === 'LONG' ? 'text-[#10B981]' : 'text-[#F43F5E]'
                         }`}
                       >
                         {selectedPosition.side} ${selectedPosition.sizeUsd.toFixed(0)}
                       </span>
                       <span
                         className={`font-bold ${
-                          selectedPosition.unrealizedPnl >= 0 ? 'text-[#0EA96B]' : 'text-[#E11D48]'
+                          selectedPosition.unrealizedPnl >= 0 ? 'text-[#10B981]' : 'text-[#F43F5E]'
                         }`}
                       >
                         {formatUsd(selectedPosition.unrealizedPnl, true)} (
@@ -577,22 +601,22 @@ export default function App() {
                         {selectedPosition.unrealizedPnlPct.toFixed(2)}%)
                       </span>
                     </div>
-                    <div className="flex items-center justify-between text-[10px] text-[#5F7069]">
-                      <span>In {formatPrice(selectedPosition.entryPrice)}</span>
+                    <div className="flex items-center justify-between text-[10px] text-[#7C8EA6]">
+                      <span>IN {formatPrice(selectedPosition.entryPrice)}</span>
                       <span>TP {formatPrice(selectedPosition.takeProfitPrice)}</span>
                       <span>SL {formatPrice(selectedPosition.stopLossPrice)}</span>
                     </div>
                     <button
                       onClick={() => handleClosePosition(selectedPosition.id)}
-                      className="w-full py-1 mt-1 rounded border border-[#DCE5E0] bg-white hover:bg-[#FFF1F2] hover:border-[#FECDD3] hover:text-[#E11D48] text-[10.5px] font-semibold transition-colors cursor-pointer"
+                      className="w-full py-1.5 mt-1 rounded border border-[#F43F5E]/40 bg-[#F43F5E]/10 hover:bg-[#F43F5E]/20 text-[#FB7185] text-[10.5px] font-bold transition-colors cursor-pointer"
                     >
-                      Close Position
+                      CLOSE POSITION
                     </button>
                   </div>
                 ) : (
                   <div className="py-1.5 text-center">
-                    <div className="text-[13px] font-bold text-[#0C1210]">Flat</div>
-                    <div className="text-[10.5px] text-[#7A8A83]">
+                    <div className="text-[13px] font-bold text-[#E6EDF5]">FLAT</div>
+                    <div className="text-[10px] text-[#64748B]">
                       {stats.cooldownRemainingSec > 0
                         ? `Cooldown ${stats.cooldownRemainingSec}s`
                         : stats.circuitBreakerActive
@@ -606,7 +630,42 @@ export default function App() {
           </div>
         </section>
 
-        {/* MIDDLE OKX TICKER / WATCHLIST RIBBON (matching reference video) */}
+        <section className="grid grid-cols-2 lg:grid-cols-12 gap-2.5 font-mono tabular-nums">
+          <button
+            type="button"
+            onClick={() => setFormulaIdx((i) => (i + 1) % formulas.length)}
+            className="col-span-2 lg:col-span-4 astra-card rounded-xl px-4 py-2.5 text-left hover:border-[#22D3EE]/50 transition-colors cursor-pointer"
+          >
+            <div className="flex items-center justify-between text-[9.5px] text-[#64748B]">
+              <span>{activeFormula.label}</span>
+              <span className="text-[#22D3EE] font-bold">{activeFormula.val}</span>
+            </div>
+            <div className="mt-1 text-[13px] lg:text-[14px] font-bold text-[#E6EDF5] truncate">
+              {activeFormula.eq}
+            </div>
+          </button>
+
+          <div className="lg:col-span-2 astra-card rounded-xl px-3.5 py-2.5">
+            <div className="text-[9.5px] text-[#64748B]">q · CONFIDENCE</div>
+            <div className="mt-0.5 text-[16px] font-extrabold text-[#22D3EE]">{pProb.toFixed(2)}</div>
+          </div>
+
+          <div className="lg:col-span-2 astra-card rounded-xl px-3.5 py-2.5">
+            <div className="text-[9.5px] text-[#64748B]">I · RSI (14)</div>
+            <div className="mt-0.5 text-[16px] font-extrabold text-[#A855F7]">{scanner.rsi14.toFixed(1)}</div>
+          </div>
+
+          <div className="lg:col-span-2 astra-card rounded-xl px-3.5 py-2.5">
+            <div className="text-[9.5px] text-[#64748B]">Λ · PROFIT FACTOR</div>
+            <div className="mt-0.5 text-[16px] font-extrabold text-[#10B981]">{stats.profitFactor.toFixed(2)}</div>
+          </div>
+
+          <div className="lg:col-span-2 astra-card rounded-xl px-3.5 py-2.5">
+            <div className="text-[9.5px] text-[#64748B]">δ · ATR VOLATILITY</div>
+            <div className="mt-0.5 text-[16px] font-extrabold text-[#EC4899]">{scanner.atrPct.toFixed(2)}%</div>
+          </div>
+        </section>
+
         <section className="flex items-center gap-1.5 overflow-x-auto pb-1">
           {state.tickers.map((t) => {
             const isSelected = t.instId === state.selectedInstId;
@@ -618,48 +677,43 @@ export default function App() {
                 onClick={() => handleSelectPair(t.instId)}
                 className={`flex items-center gap-2 px-3 py-1.5 rounded-lg border text-[11px] font-mono tabular-nums whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
                   isSelected
-                    ? 'bg-white border-[#0C1210] shadow-xs text-[#0C1210]'
-                    : 'bg-white border-[#E2E8E4] text-[#5F7069] hover:border-[#A8B7B0] hover:text-[#0C1210]'
+                    ? 'bg-[#0F1826] border-[#22D3EE] text-[#E6EDF5]'
+                    : 'bg-[#090E16] border-[#1A2536] text-[#7C8EA6] hover:border-[#334155] hover:text-[#E6EDF5]'
                 }`}
               >
                 <span
-                  className="w-2.5 h-2.5 rounded-full shrink-0"
+                  className="w-2 h-2 rounded-full shrink-0"
                   style={{ backgroundColor: t.color }}
                   aria-hidden="true"
                 />
-                <span className="font-bold text-[#0C1210]">{t.symbol}</span>
+                <span className="font-bold text-[#E6EDF5]">{t.symbol}</span>
                 <span>{formatPrice(t.price)}</span>
-                <span className={up ? 'text-[#0EA96B] font-semibold' : 'text-[#E11D48] font-semibold'}>
+                <span className={up ? 'text-[#10B981] font-semibold' : 'text-[#F43F5E] font-semibold'}>
                   {up ? '+' : ''}
                   {t.changePct24h.toFixed(1)}%
                 </span>
-                {hasPos && (
-                  <span className="text-[9.5px] font-bold text-[#0EA96B]">OPEN</span>
-                )}
+                {hasPos && <span className="text-[9px] font-bold text-[#22D3EE]">OPEN</span>}
               </button>
             );
           })}
         </section>
 
-        {/* LOWER WORKSPACE: Chart & Analytics (Left) + Execution & Alert Feed (Right) */}
         <section className="grid grid-cols-1 lg:grid-cols-12 gap-3 flex-1 items-stretch">
-          {/* LEFT MAIN PANEL (~67% width) */}
-          <div className="lg:col-span-8 bg-white border border-[#E2E8E4] rounded-xl flex flex-col overflow-hidden min-h-[360px]">
-            {/* Panel Header + View Tabs */}
-            <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 border-b border-[#EBF0EC]">
+          <div className="lg:col-span-8 astra-card rounded-xl flex flex-col overflow-hidden min-h-[360px]">
+            <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 border-b border-[#182232]">
               <div className="flex items-center gap-2.5 font-mono text-xs tabular-nums min-w-0">
-                <span className="font-bold text-[#0C1210] text-[13px]">
+                <span className="font-bold text-[#E6EDF5] text-[13px]">
                   {selectedTicker?.instId ?? state.selectedInstId}
                 </span>
-                <span className="text-[#7A8A83]">1m</span>
-                <span className="font-semibold text-[#0C1210]">
+                <span className="text-[#64748B]">1m</span>
+                <span className="font-bold text-[#22D3EE]">
                   ${formatPrice(selectedTicker?.price ?? 0)}
                 </span>
                 <span
                   className={
                     (selectedTicker?.changePct24h ?? 0) >= 0
-                      ? 'text-[#0EA96B] font-semibold'
-                      : 'text-[#E11D48] font-semibold'
+                      ? 'text-[#10B981] font-bold'
+                      : 'text-[#F43F5E] font-bold'
                   }
                 >
                   {(selectedTicker?.changePct24h ?? 0) >= 0 ? '+' : ''}
@@ -667,7 +721,7 @@ export default function App() {
                 </span>
               </div>
 
-              <div className="flex items-center gap-1 p-0.5 bg-[#F1F5F3] rounded-lg">
+              <div className="flex items-center gap-1 p-0.5 bg-[#060A11] border border-[#182232] rounded-lg">
                 {(
                   [
                     { id: 'candles', label: 'Candles' },
@@ -679,10 +733,10 @@ export default function App() {
                   <button
                     key={t.id}
                     onClick={() => setLowerTab(t.id)}
-                    className={`px-2.5 py-1 rounded-md text-[11px] font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                    className={`px-2.5 py-1 rounded-md text-[11px] font-mono font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
                       lowerTab === t.id
-                        ? 'bg-white text-[#0C1210] shadow-xs'
-                        : 'text-[#5F7069] hover:text-[#0C1210]'
+                        ? 'bg-[#132033] text-[#22D3EE]'
+                        : 'text-[#7C8EA6] hover:text-[#E6EDF5]'
                     }`}
                   >
                     {t.label}
@@ -691,7 +745,6 @@ export default function App() {
               </div>
             </div>
 
-            {/* Active Tab Body */}
             <div className="flex-1 pt-2 flex flex-col">
               {lowerTab === 'candles' && (
                 <CandleChart
@@ -703,22 +756,20 @@ export default function App() {
                 />
               )}
 
-              {lowerTab === 'equity' && (
-                <EquityChart points={state.equityCurve} stats={stats} />
-              )}
+              {lowerTab === 'equity' && <EquityChart points={state.equityCurve} stats={stats} />}
 
               {lowerTab === 'positions' && (
                 <div className="flex-1 overflow-x-auto px-4 pb-3">
                   {state.positions.length === 0 ? (
-                    <div className="h-[240px] flex flex-col items-center justify-center text-center gap-2 text-xs text-[#5F7069]">
-                      <div className="font-semibold text-[#0C1210]">No active positions open</div>
+                    <div className="h-[240px] flex flex-col items-center justify-center text-center gap-2 text-xs text-[#7C8EA6]">
+                      <div className="font-semibold text-[#E6EDF5]">No active positions open</div>
                       <p className="max-w-xs">
-                        The AI swarm scans OKX pairs every {risk.scanIntervalSec}s and enters only
-                        when consensus meets your {risk.minConfidence}% confidence gate.
+                        Astra scans OKX pairs every {risk.scanIntervalSec}s and enters when consensus
+                        meets your {risk.minConfidence}% confidence gate.
                       </p>
                       <button
                         onClick={() => handleManualTrade('LONG')}
-                        className="mt-1 px-3 py-1.5 rounded-lg bg-[#0EA96B] text-white text-xs font-semibold cursor-pointer"
+                        className="mt-1 px-3 py-1.5 rounded-lg bg-[#10B981] text-[#04100C] text-xs font-bold cursor-pointer"
                       >
                         Open {selectedTicker?.symbol} Long
                       </button>
@@ -726,7 +777,7 @@ export default function App() {
                   ) : (
                     <table className="w-full text-left border-collapse font-mono text-[11px] tabular-nums">
                       <thead>
-                        <tr className="border-b border-[#E2E8E4] text-[#7A8A83]">
+                        <tr className="border-b border-[#1A2536] text-[#64748B]">
                           <th className="py-2 font-medium">Pair</th>
                           <th className="py-2 font-medium">Side</th>
                           <th className="py-2 font-medium text-right">Size</th>
@@ -741,13 +792,13 @@ export default function App() {
                         {state.positions.map((p) => (
                           <tr
                             key={p.id}
-                            className="border-b border-[#F1F5F3] hover:bg-[#F8FAF9] cursor-pointer"
+                            className="border-b border-[#131C2B] hover:bg-[#0D1420] cursor-pointer"
                             onClick={() => handleSelectPair(p.instId)}
                           >
-                            <td className="py-2.5 font-bold text-[#0C1210]">{p.instId}</td>
+                            <td className="py-2.5 font-bold text-[#E6EDF5]">{p.instId}</td>
                             <td
                               className={`py-2.5 font-bold ${
-                                p.side === 'LONG' ? 'text-[#0EA96B]' : 'text-[#E11D48]'
+                                p.side === 'LONG' ? 'text-[#10B981]' : 'text-[#F43F5E]'
                               }`}
                             >
                               {p.side} {p.leverage}x
@@ -755,12 +806,12 @@ export default function App() {
                             <td className="py-2.5 text-right">${p.sizeUsd.toFixed(0)}</td>
                             <td className="py-2.5 text-right">{formatPrice(p.entryPrice)}</td>
                             <td className="py-2.5 text-right">{formatPrice(p.markPrice)}</td>
-                            <td className="py-2.5 text-right text-[#5F7069]">
+                            <td className="py-2.5 text-right text-[#7C8EA6]">
                               {formatPrice(p.stopLossPrice)} / {formatPrice(p.takeProfitPrice)}
                             </td>
                             <td
                               className={`py-2.5 text-right font-bold ${
-                                p.unrealizedPnl >= 0 ? 'text-[#0EA96B]' : 'text-[#E11D48]'
+                                p.unrealizedPnl >= 0 ? 'text-[#10B981]' : 'text-[#F43F5E]'
                               }`}
                             >
                               {formatUsd(p.unrealizedPnl, true)} ({p.unrealizedPnlPct.toFixed(2)}%)
@@ -771,7 +822,7 @@ export default function App() {
                                   e.stopPropagation();
                                   void handleClosePosition(p.id);
                                 }}
-                                className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[#DCE5E0] hover:bg-[#FFF1F2] hover:text-[#E11D48] text-[10.5px] font-semibold cursor-pointer"
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[#1E2B3D] hover:bg-[#F43F5E]/15 hover:text-[#FB7185] text-[10.5px] font-semibold cursor-pointer"
                               >
                                 <X size={11} />
                                 Close
@@ -788,13 +839,13 @@ export default function App() {
               {lowerTab === 'history' && (
                 <div className="flex-1 flex flex-col px-4 pb-3">
                   <div className="flex items-center justify-between pb-2">
-                    <span className="text-[11px] font-mono text-[#5F7069]">
+                    <span className="text-[11px] font-mono text-[#7C8EA6]">
                       {stats.wins} wins · {stats.losses} losses · Net {formatUsd(stats.realizedPnl, true)}
                     </span>
                     <button
                       onClick={handleExportCsv}
                       disabled={state.trades.length === 0}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-[#DCE5E0] hover:bg-[#F1F5F3] text-[11px] font-semibold text-[#0C1210] cursor-pointer disabled:opacity-40"
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-[#1E2B3D] hover:bg-[#131C2B] text-[11px] font-mono font-semibold text-[#E6EDF5] cursor-pointer disabled:opacity-40"
                     >
                       <Download size={12} />
                       CSV
@@ -802,13 +853,13 @@ export default function App() {
                   </div>
                   <div className="overflow-x-auto max-h-[240px] overflow-y-auto">
                     {state.trades.length === 0 ? (
-                      <div className="py-12 text-center text-xs text-[#7A8A83]">
+                      <div className="py-12 text-center text-xs text-[#64748B]">
                         Executed trades and Telegram delivery status will appear here.
                       </div>
                     ) : (
                       <table className="w-full text-left border-collapse font-mono text-[11px] tabular-nums">
-                        <thead className="sticky top-0 bg-white">
-                          <tr className="border-b border-[#E2E8E4] text-[#7A8A83]">
+                        <thead className="sticky top-0 bg-[#0A0F17]">
+                          <tr className="border-b border-[#1A2536] text-[#64748B]">
                             <th className="py-2 font-medium">Time</th>
                             <th className="py-2 font-medium">Pair</th>
                             <th className="py-2 font-medium">Side</th>
@@ -821,36 +872,36 @@ export default function App() {
                         </thead>
                         <tbody>
                           {state.trades.map((tr) => (
-                            <tr key={tr.id} className="border-b border-[#F1F5F3] hover:bg-[#F8FAF9]">
-                              <td className="py-2 text-[#7A8A83]">{formatClock(tr.closedAt)}</td>
-                              <td className="py-2 font-bold text-[#0C1210]">{tr.symbol}</td>
+                            <tr key={tr.id} className="border-b border-[#131C2B] hover:bg-[#0D1420]">
+                              <td className="py-2 text-[#64748B]">{formatClock(tr.closedAt)}</td>
+                              <td className="py-2 font-bold text-[#E6EDF5]">{tr.symbol}</td>
                               <td
                                 className={`py-2 font-bold ${
-                                  tr.side === 'LONG' ? 'text-[#0EA96B]' : 'text-[#E11D48]'
+                                  tr.side === 'LONG' ? 'text-[#10B981]' : 'text-[#F43F5E]'
                                 }`}
                               >
                                 {tr.side}
                               </td>
-                              <td className="py-2 text-right text-[#5F7069]">
+                              <td className="py-2 text-right text-[#7C8EA6]">
                                 {formatPrice(tr.entryPrice)} → {formatPrice(tr.exitPrice)}
                               </td>
                               <td
                                 className={`py-2 text-right font-bold ${
-                                  tr.win ? 'text-[#0EA96B]' : 'text-[#E11D48]'
+                                  tr.win ? 'text-[#10B981]' : 'text-[#F43F5E]'
                                 }`}
                               >
                                 {formatUsd(tr.pnlUsd, true)}
                               </td>
-                              <td className="py-2 text-[#5F7069]">{tr.exitReason.replace('_', ' ')}</td>
-                              <td className="py-2 text-[#5F7069]">{tr.source}</td>
+                              <td className="py-2 text-[#7C8EA6]">{tr.exitReason.replace('_', ' ')}</td>
+                              <td className="py-2 text-[#22D3EE]">{tr.source}</td>
                               <td className="py-2 text-right">
                                 <span
                                   className={
                                     tr.telegramStatus === 'sent'
-                                      ? 'text-[#0EA96B]'
+                                      ? 'text-[#10B981]'
                                       : tr.telegramStatus === 'failed'
-                                        ? 'text-[#E11D48]'
-                                        : 'text-[#94A3B8]'
+                                        ? 'text-[#F43F5E]'
+                                        : 'text-[#64748B]'
                                   }
                                 >
                                   {tr.telegramStatus === 'sent'
@@ -871,19 +922,18 @@ export default function App() {
             </div>
           </div>
 
-          {/* RIGHT EXECUTION FEED PANEL (~33% width, matching reference video) */}
-          <aside className="lg:col-span-4 bg-white border border-[#E2E8E4] rounded-xl flex flex-col overflow-hidden max-h-[410px]">
-            <div className="flex items-center justify-between gap-2 px-4 py-2.5 border-b border-[#EBF0EC]">
-              <div className="font-mono text-[11px] font-semibold text-[#0C1210] tabular-nums">
+          <aside className="lg:col-span-4 astra-card rounded-xl flex flex-col overflow-hidden max-h-[410px]">
+            <div className="flex items-center justify-between gap-2 px-4 py-2.5 border-b border-[#182232]">
+              <div className="font-mono text-[11px] font-semibold text-[#E6EDF5] tabular-nums">
                 {stats.wins} win · {stats.losses} loss · feed
               </div>
-              <div className="flex items-center gap-0.5 bg-[#F1F5F3] p-0.5 rounded-md">
+              <div className="flex items-center gap-0.5 bg-[#060A11] border border-[#182232] p-0.5 rounded-md">
                 {(['ALL', 'TRADES', 'AI', 'TG'] as const).map((f) => (
                   <button
                     key={f}
                     onClick={() => setFeedFilter(f)}
                     className={`px-2 py-0.5 rounded text-[10px] font-mono font-semibold cursor-pointer transition-colors ${
-                      feedFilter === f ? 'bg-white text-[#0C1210] shadow-xs' : 'text-[#5F7069]'
+                      feedFilter === f ? 'bg-[#132033] text-[#22D3EE]' : 'text-[#64748B]'
                     }`}
                   >
                     {f}
@@ -892,23 +942,23 @@ export default function App() {
               </div>
             </div>
 
-            <div className="flex-1 overflow-y-auto divide-y divide-[#F1F5F3]">
+            <div className="flex-1 overflow-y-auto divide-y divide-[#131C2B]">
               {filteredFeed.length === 0 ? (
-                <div className="p-6 text-center text-xs text-[#7A8A83]">
+                <div className="p-6 text-center text-xs text-[#64748B]">
                   Waiting for matching execution events.
                 </div>
               ) : (
                 filteredFeed.map((ev) => {
                   const tagColor =
                     ev.type === 'BUY'
-                      ? 'text-[#0EA96B]'
+                      ? 'text-[#10B981]'
                       : ev.type === 'SELL'
-                        ? 'text-[#E11D48]'
+                        ? 'text-[#F43F5E]'
                         : ev.type === 'TG'
-                          ? 'text-[#0891B2]'
+                          ? 'text-[#22D3EE]'
                           : ev.type === 'RISK'
-                            ? 'text-[#D97706]'
-                            : 'text-[#64746E]';
+                            ? 'text-[#F59E0B]'
+                            : 'text-[#A855F7]';
 
                   return (
                     <div
@@ -916,11 +966,11 @@ export default function App() {
                       onClick={() => {
                         if (ev.instId) void handleSelectPair(ev.instId);
                       }}
-                      className={`px-3.5 py-2 flex items-start gap-2.5 text-[11px] hover:bg-[#F8FAF9] transition-colors animate-feed-in ${
+                      className={`px-3.5 py-2 flex items-start gap-2.5 text-[11px] hover:bg-[#0D1420] transition-colors animate-feed-in ${
                         ev.instId ? 'cursor-pointer' : ''
                       }`}
                     >
-                      <span className="font-mono text-[10px] text-[#7A8A83] tabular-nums shrink-0 pt-0.5">
+                      <span className="font-mono text-[10px] text-[#64748B] tabular-nums shrink-0 pt-0.5">
                         {formatClock(ev.time)}
                       </span>
                       <span className={`font-mono text-[10px] font-bold w-10 shrink-0 pt-0.5 ${tagColor}`}>
@@ -928,18 +978,18 @@ export default function App() {
                       </span>
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center justify-between gap-2">
-                          <span className="font-semibold text-[#0C1210] truncate">{ev.title}</span>
+                          <span className="font-semibold text-[#E6EDF5] truncate">{ev.title}</span>
                           {ev.pnlUsd !== undefined && (
                             <span
                               className={`font-mono text-[10.5px] font-bold tabular-nums shrink-0 ${
-                                ev.pnlUsd >= 0 ? 'text-[#0EA96B]' : 'text-[#E11D48]'
+                                ev.pnlUsd >= 0 ? 'text-[#10B981]' : 'text-[#F43F5E]'
                               }`}
                             >
                               {formatUsd(ev.pnlUsd, true)}
                             </span>
                           )}
                         </div>
-                        <p className="text-[10.5px] text-[#5F7069] truncate">{ev.detail}</p>
+                        <p className="text-[10.5px] text-[#7C8EA6] truncate">{ev.detail}</p>
                       </div>
                     </div>
                   );
@@ -950,7 +1000,6 @@ export default function App() {
         </section>
       </main>
 
-      {/* Settings Drawer for Risk Controls, OKX API v5 Keys, and Telegram Alerts */}
       <SettingsDrawer
         open={drawerOpen}
         initialTab={drawerTab}
