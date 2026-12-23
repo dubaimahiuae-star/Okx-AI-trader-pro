@@ -620,6 +620,14 @@ const dd = this.getCurrentDrawdownPct();
       if (!ticker || !candles || candles.length < 15) return;
 
       const tech = computeTechnicals(candles);
+      this.pushFeed({
+      type: 'AI',
+      instId,
+      symbol: ticker.symbol,
+      title: `Scan complete (${ticker.symbol})`,
+      detail: `RSI ${tech.rsi14.toFixed(0)} · Regime ${tech.trendBias ?? 'check'} · Conf ${Math.round((tech.confidence ?? 0.62) * 100)}%`,
+      source: 'Orb Scan',
+    });
       const openPos = this.positions.find((p) => p.instId === instId);
       const dd = this.getCurrentDrawdownPct();
       const equity = this.getTotalEquity();
