@@ -151,6 +151,21 @@ const HIGH_BETA_PAIRS = new Set([
   'APE-USDT',
 ]);
 
+const LIQUID_DEFAULT_PAIRS = [
+  'BTC-USDT',
+  'ETH-USDT',
+  'SOL-USDT',
+  'XRP-USDT',
+  'DOGE-USDT',
+  'SUI-USDT',
+  'AVAX-USDT',
+  'ADA-USDT',
+  'ARB-USDT',
+  'APT-USDT',
+  'AAVE-USDT',
+  'ENA-USDT',
+];
+
 export class TradingDeskEngine {
   private running = true;
   private startedAt = Date.now();
@@ -209,13 +224,13 @@ export class TradingDeskEngine {
     trailingStopEnabled: true,
     trailingStopPct: 0.55,
     maxDailyDrawdownPct: 6.5,
-    minConfidence: 70,
+    minConfidence: 66,
     cooldownLosses: 3,
     cooldownSec: 45,
     engineMode: 'hybrid-ai',
     executionMode: 'paper',
     allowShorts: true,
-    enabledPairs: WATCH_PAIRS.map((p) => p.instId),
+    enabledPairs: LIQUID_DEFAULT_PAIRS,
   };
 
   private tickers: Map<string, MarketTicker> = new Map();
@@ -375,7 +390,6 @@ export class TradingDeskEngine {
         if (candles.length > 0) {
           const last = candles[candles.length - 1];
           const priceJump = Math.abs(raw.last - last.close) / Math.max(raw.last, 1e-9);
-          // Rebase initial synthetic candles to live price so there is never a fake -50% crash spike
           if (!this.lastCandleFetchByPair.has(def.instId) && priceJump > 0.1) {
             candles = generateInitialCandles(raw.last, def.volScale, 60);
             this.candlesByPair.set(def.instId, candles);
