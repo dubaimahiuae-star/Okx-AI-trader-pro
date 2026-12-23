@@ -37,6 +37,9 @@ import {
   type TelegramConfig,
 } from './telegram.ts';
 
+const CANDLE_BAR = '5m';
+const CANDLE_MS = 300_000;
+
 function uid(prefix: string): string {
   return `${prefix}_${crypto.randomBytes(4).toString('hex')}`;
 }
@@ -48,7 +51,7 @@ function generateInitialCandles(basePrice: number, volScale: number, count = 60)
   let drift = (Math.random() - 0.48) * volScale * 0.35;
 
   for (let i = count; i > 0; i--) {
-    const time = Math.floor((now - i * 60_000) / 60_000) * 60_000;
+    const time = Math.floor((now - i * CANDLE_MS) / CANDLE_MS) * CANDLE_MS;
     if (i % 14 === 0) {
       drift = (Math.random() - 0.48) * volScale * 0.45;
     }
@@ -323,7 +326,7 @@ export class TradingDeskEngine {
     this.pushFeed({
       type: 'SYSTEM',
       title: 'Trading Desk Initialized',
-      detail: `16 AI specialist agents armed · ${this.risk.tradesPerMinute} trades/min cap · Risk ${this.risk.riskPerTradePct}%/trade`,
+      detail: `5m candles · 16 AI agents · ${this.risk.tradesPerMinute} trades/min cap · Risk ${this.risk.riskPerTradePct}%/trade`,
       source: 'Risk Guard',
     });
 
@@ -394,7 +397,7 @@ export class TradingDeskEngine {
             candles = generateInitialCandles(raw.last, def.volScale, 60);
             this.candlesByPair.set(def.instId, candles);
           } else {
-            const bucket = Math.floor(now / 60_000) * 60_000;
+            const bucket = Math.floor(now / CANDLE_MS) * CANDLE_MS;
             if (bucket > last.time) {
               candles.push({
                 time: bucket,
@@ -437,7 +440,7 @@ export class TradingDeskEngine {
       }
 
       if (includeCandles) {
-        const candleRes = await fetchOkxCandles(this.selectedInstId, '1m', 60);
+        const candleRes = await fetchOkxCandles(this.selectedInstId, CANDLE_BAR, 60);
         if (candleRes.ok && candleRes.candles.length >= 20) {
           this.candlesByPair.set(this.selectedInstId, candleRes.candles);
           this.lastCandleFetchByPair.set(this.selectedInstId, Date.now());
@@ -453,7 +456,7 @@ export class TradingDeskEngine {
 
   private advanceSimulatedMarket(): void {
     const now = Date.now();
-    const bucket = Math.floor(now / 60_000) * 60_000;
+    const bucket = Math.floor(now / CANDLE_MS) * CANDLE_MS;
 
     for (const def of WATCH_PAIRS) {
       const candles = this.candlesByPair.get(def.instId);
@@ -664,11 +667,11 @@ export class TradingDeskEngine {
           ? forcedInstId
           : enabled[this.scanPairIndex++ % enabled.length];
 
-      // Ensure real OKX 1m candles are loaded for each scanned pair (cached 60s)
+      // Ensure real OKX 5m candles are loaded for each scanned pair (refreshed every 60s)
       if (this.dataSource === 'okx-live') {
         const lastFetch = this.lastCandleFetchByPair.get(instId) ?? 0;
         if (Date.now() - lastFetch >= 60_000) {
-          const candleRes = await fetchOkxCandles(instId, '1m', 60);
+          const candleRes = await fetchOkxCandles(instId, CANDLE_BAR, 60);
           if (candleRes.ok && candleRes.candles.length >= 20) {
             this.candlesByPair.set(instId, candleRes.candles);
             this.lastCandleFetchByPair.set(instId, Date.now());
@@ -1160,7 +1163,7 @@ export class TradingDeskEngine {
     if (!this.tickers.has(instId)) return;
     this.selectedInstId = instId;
     if (this.dataSource === 'okx-live') {
-      void fetchOkxCandles(instId, '1m', 60).then((res) => {
+      void fetchOkxCandles(instId, CANDLE_BAR, 60).then((res) => {
         if (res.ok && res.candles.length >= 20) {
           this.candlesByPair.set(instId, res.candles);
           this.lastCandleFetchByPair.set(instId, Date.now());
