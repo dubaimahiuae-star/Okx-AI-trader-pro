@@ -87,7 +87,7 @@ export default function App() {
   };
 
   const handleScanNow = async (instId?: string) => {
-  if (scanning) return;
+  const w = window as any; const now = Date.now(); if (scanning || w.__scanLock || now - (w.__lastScanAt || 0) < 1500) return; w.__scanLock = true; w.__lastScanAt = now;
   setScanning(true);
   try {
     const res = await fetch('https://okx-ai-trader-pro.onrender.com/api/bot/scan', {
@@ -106,7 +106,7 @@ export default function App() {
   } catch (err) {
     showToast(false, err instanceof Error ? err.message : 'Network error during scan.');
   } finally {
-    setScanning(false);
+    setTimeout(() => { (window as any).__scanLock = false; setScanning(false); }, 1500);
   }
 };
 
