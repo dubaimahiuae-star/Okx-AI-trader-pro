@@ -104,10 +104,10 @@ function computeSmartMoney(candles: Candle[], atr: number, price: number): Smart
 
   const sweptLow = recent3.some((c) => c.low < sslPool);
   const sweptHigh = recent3.some((c) => c.high > bslPool);
-  if (sweptLow && last.close > sslPool) {
+  if (sweptLow && last.close > sslPool && last.close >= last.open) {
     liquiditySweep = 'BULL_SWEEP';
     sweepLevel = sslPool;
-  } else if (sweptHigh && last.close < bslPool) {
+  } else if (sweptHigh && last.close < bslPool && last.close <= last.open) {
     liquiditySweep = 'BEAR_SWEEP';
     sweepLevel = bslPool;
   }
@@ -117,15 +117,15 @@ function computeSmartMoney(candles: Candle[], atr: number, price: number): Smart
   for (let i = n - 3; i >= Math.max(1, n - 25); i--) {
     const ob = candles[i];
     const disp = candles[i + 1];
-    const isBullOb = ob.open > ob.close && disp.close - disp.open >= atr * 1.1 && disp.close > ob.high;
-    const isBearOb = ob.close > ob.open && disp.open - disp.close >= atr * 1.1 && disp.close < ob.low;
+    const isBullOb = ob.open > ob.close && disp.close - disp.open >= atr * 1.15 && disp.close > ob.high;
+    const isBearOb = ob.close > ob.open && disp.open - disp.close >= atr * 1.15 && disp.close < ob.low;
 
-    if (isBullOb && price >= ob.low * 0.996 && price <= ob.high * 1.005 && last.close >= last.open) {
+    if (isBullOb && price >= ob.low * 0.996 && price <= ob.high * 1.005 && last.close > last.open) {
       orderBlockSignal = 'BULL_OB_RETEST';
       obZone = `${ob.low.toPrecision(5)}-${ob.high.toPrecision(5)}`;
       break;
     }
-    if (isBearOb && price >= ob.low * 0.995 && price <= ob.high * 1.004 && last.close <= last.open) {
+    if (isBearOb && price >= ob.low * 0.995 && price <= ob.high * 1.004 && last.close < last.open) {
       orderBlockSignal = 'BEAR_OB_RETEST';
       obZone = `${ob.low.toPrecision(5)}-${ob.high.toPrecision(5)}`;
       break;
@@ -136,11 +136,11 @@ function computeSmartMoney(candles: Candle[], atr: number, price: number): Smart
   for (let i = n - 1; i >= Math.max(2, n - 16); i--) {
     const c2 = candles[i - 2];
     const c0 = candles[i];
-    if (c0.low > c2.high && price >= c2.high * 0.998 && price <= c0.low * 1.006) {
+    if (c0.low > c2.high && price >= c2.high * 0.998 && price <= c0.low * 1.006 && last.close > last.open) {
       fvgSignal = 'BULL_FVG';
       break;
     }
-    if (c0.high < c2.low && price >= c0.high * 0.994 && price <= c2.low * 1.002) {
+    if (c0.high < c2.low && price >= c0.high * 0.994 && price <= c2.low * 1.002 && last.close < last.open) {
       fvgSignal = 'BEAR_FVG';
       break;
     }
@@ -445,57 +445,67 @@ export function evaluateQuantDecision(params: {
   const bullCount = agentVotes.filter((v) => v.signal === 'BUY').length;
   const bearCount = agentVotes.filter((v) => v.signal === 'SELL').length;
 
-  const orderflowBullOk = !micro || (micro.orderbookImbalancePct > -20 && micro.takerDeltaPct > -20);
-  const orderflowBearOk = !micro || (micro.orderbookImbalancePct < 20 && micro.takerDeltaPct < 20);
+  // Require real tape confirmation (buyers must actually control Taker CVD & Book for longs, and vice-versa)
+  const orderflowBullOk = !micro || (micro.takerDeltaPct >= 2 && micro.orderbookImbalancePct >= 0);
+  const orderflowBearOk = !micro || (micro.takerDeltaPct <= -2 && micro.orderbookImbalancePct <= 0);
 
-  const bullSweepReady = smc.liquiditySweep === 'BULL_SWEEP' && tech.rsi14 <= 64 && orderflowBullOk;
-  const bearSweepReady = smc.liquiditySweep === 'BEAR_SWEEP' && tech.rsi14 >= 36 && orderflowBearOk;
+  const bullSweepReady =
+    smc.liquiditySweep === 'BULL_SWEEP' &&
+    tech.rsi14 <= 62 &&
+    bullCount > bearCount &&
+    orderflowBullOk;
+
+  const bearSweepReady =
+    smc.liquiditySweep === 'BEAR_SWEEP' &&
+    tech.rsi14 >= 38 &&
+    bearCount > bullCount &&
+    orderflowBearOk;
 
   const bullObReady =
-    smc.orderBlockSignal !== 'BEAR_OB_RETEST' &&
-    smc.fvgSignal !== 'BEAR_FVG' &&
     (smc.orderBlockSignal === 'BULL_OB_RETEST' || smc.fvgSignal === 'BULL_FVG') &&
-    tech.rsi14 <= 64 &&
-    bullCount >= 3 &&
+    tech.rsi14 <= 62 &&
+    tech.momentum5 > -0.15 &&
+    bullCount >= 4 &&
+    bullCount > bearCount &&
     orderflowBullOk;
 
   const bearObReady =
-    smc.orderBlockSignal !== 'BULL_OB_RETEST' &&
-    smc.fvgSignal !== 'BULL_FVG' &&
     (smc.orderBlockSignal === 'BEAR_OB_RETEST' || smc.fvgSignal === 'BEAR_FVG') &&
-    tech.rsi14 >= 34 &&
-    bearCount >= 3 &&
+    tech.rsi14 >= 36 &&
+    tech.momentum5 < 0.15 &&
+    bearCount >= 4 &&
+    bearCount > bullCount &&
     orderflowBearOk;
 
   const bullTrendSetup =
-    smc.orderBlockSignal !== 'BEAR_OB_RETEST' &&
     tech.price > tech.ema50 &&
     tech.ema9 > tech.ema21 &&
     tech.macdHist > 0 &&
-    tech.momentum5 > 0.04 &&
-    tech.rsi14 >= 38 &&
-    tech.rsi14 <= 66 &&
-    tech.volumeRatio >= 0.75 &&
-    bullCount >= 4 &&
-    composite >= 10 &&
+    tech.momentum5 > 0.06 &&
+    tech.rsi14 >= 42 &&
+    tech.rsi14 <= 64 &&
+    tech.volumeRatio >= 0.85 &&
+    bullCount >= 5 &&
+    bullCount > bearCount + 1 &&
+    composite >= 14 &&
     orderflowBullOk;
 
   const bearTrendSetup =
-    smc.orderBlockSignal !== 'BULL_OB_RETEST' &&
     tech.price < tech.ema50 &&
     tech.ema9 < tech.ema21 &&
     tech.macdHist < 0 &&
-    tech.momentum5 < -0.04 &&
-    tech.rsi14 >= 28 &&
-    tech.rsi14 <= 62 &&
-    tech.volumeRatio >= 0.75 &&
-    bearCount >= 4 &&
-    composite <= -10 &&
+    tech.momentum5 < -0.06 &&
+    tech.rsi14 >= 34 &&
+    tech.rsi14 <= 58 &&
+    tech.volumeRatio >= 0.85 &&
+    bearCount >= 5 &&
+    bearCount > bullCount + 1 &&
+    composite <= -14 &&
     orderflowBearOk;
 
   let action: TradeSide = 'SKIP';
   let confidence = Math.round(clamp(48 + Math.abs(composite) * 0.35, 40, 64));
-  let reason = `${tech.regime} — awaiting SMC sweep/OB or EMA50+Orderflow alignment (${bullCount}B/${bearCount}S).`;
+  let reason = `${tech.regime} — waiting for confirmed CVD + SMC/Trend alignment (${bullCount}B/${bearCount}S).`;
 
   if (drawdownPct >= maxDrawdownPct * 0.9) {
     action = 'SKIP';
@@ -513,11 +523,9 @@ export function evaluateQuantDecision(params: {
     const tag = bullSweepReady
       ? 'SMC BULL_SWEEP'
       : bullObReady
-        ? smc.orderBlockSignal === 'BULL_OB_RETEST'
-          ? 'SMC BULL_OB_RETEST'
-          : 'SMC BULL_FVG'
+        ? `SMC ${smc.orderBlockSignal !== 'NONE' ? smc.orderBlockSignal : smc.fvgSignal}`
         : tech.regime;
-    reason = `${tag}: ${bullCount}B, CVD ${micro?.takerDeltaPct ?? 0}%, Book ${micro?.orderbookImbalancePct ?? 0}%, RSI ${tech.rsi14.toFixed(1)}.`;
+    reason = `${tag}: ${bullCount}B/${bearCount}S, CVD ${micro?.takerDeltaPct ?? 0}%, Book ${micro?.orderbookImbalancePct ?? 0}%, RSI ${tech.rsi14.toFixed(1)}.`;
   } else if (bearSweepReady || bearObReady || bearTrendSetup) {
     if (params.hasOpenPosition || allowShorts) {
       action = 'SELL';
@@ -527,11 +535,9 @@ export function evaluateQuantDecision(params: {
       const tag = bearSweepReady
         ? 'SMC BEAR_SWEEP'
         : bearObReady
-          ? smc.orderBlockSignal === 'BEAR_OB_RETEST'
-            ? 'SMC BEAR_OB_RETEST'
-            : 'SMC BEAR_FVG'
+          ? `SMC ${smc.orderBlockSignal !== 'NONE' ? smc.orderBlockSignal : smc.fvgSignal}`
           : tech.regime;
-      reason = `${tag}: ${bearCount}S, CVD ${micro?.takerDeltaPct ?? 0}%, Book ${micro?.orderbookImbalancePct ?? 0}%, RSI ${tech.rsi14.toFixed(1)}.`;
+      reason = `${tag}: ${bearCount}S/${bullCount}B, CVD ${micro?.takerDeltaPct ?? 0}%, Book ${micro?.orderbookImbalancePct ?? 0}%, RSI ${tech.rsi14.toFixed(1)}.`;
     } else {
       action = 'SKIP';
       confidence = 60;
@@ -539,8 +545,9 @@ export function evaluateQuantDecision(params: {
     }
   }
 
-  const stopLossPct = Number(clamp(Math.max(baseSlPct, tech.atrPct * 1.35), 0.6, 4.5).toFixed(2));
-  const takeProfitPct = Number(clamp(Math.max(baseTpPct, stopLossPct * 2.0), 1.2, 9.5).toFixed(2));
+  // Proper 5m breathing room so normal wicks don't stop out trades
+  const stopLossPct = Number(clamp(Math.max(baseSlPct, tech.atrPct * 2.2, 1.6), 1.4, 4.5).toFixed(2));
+  const takeProfitPct = Number(clamp(Math.max(baseTpPct, stopLossPct * 2.0), 2.8, 10.0).toFixed(2));
 
   return {
     action,
@@ -554,27 +561,21 @@ export function evaluateQuantDecision(params: {
   };
 }
 
-// 3 active Groq free-tier text models (100 RPD each = 300/day total)
 const GROQ_MODELS = [
   'openai/gpt-oss-120b',
   'openai/gpt-oss-20b',
-  'qwen/qwen3.8-27b',
+  'llama-3.3-70b-versatile',
+  'llama-3.1-8b-instant',
 ];
 let groqModelIndex = 0;
-const modelCooldownUntil = new Map<string, number>();
 
 async function callGroqSignalAgent(prompt: string): Promise<string> {
   const apiKey = getGroqApiKey();
   if (!apiKey) throw new Error('GROQ_API_KEY is not set');
 
-  const now = Date.now();
   let lastErr: Error | null = null;
-
   for (let attempt = 0; attempt < GROQ_MODELS.length; attempt++) {
     const model = GROQ_MODELS[(groqModelIndex + attempt) % GROQ_MODELS.length];
-    const cooldownEnd = modelCooldownUntil.get(model) ?? 0;
-    if (cooldownEnd > now) continue;
-
     try {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 12_000);
@@ -586,12 +587,11 @@ async function callGroqSignalAgent(prompt: string): Promise<string> {
         },
         body: JSON.stringify({
           model,
-          reasoning_effort: model.startsWith('qwen/') ? 'none' : 'low',
           messages: [
             {
               role: 'system',
               content:
-                'You are an institutional Smart-Money & Orderflow crypto trader. Return ONLY valid JSON with keys: action ("BUY"|"SELL"|"SKIP"), confidence (0-100), stopLossPct (number), takeProfitPct (number), riskMultiplier (number), reason (string). Approve BUY/SELL (confidence >= 70) ONLY when Liquidity Sweep / Order Block / FVG / EMA trend aligns with live L2 Orderbook Imbalance and Taker CVD without chasing overextended RSI. Otherwise return SKIP.',
+                'You are an institutional Smart-Money & Orderflow crypto trader. Return ONLY valid JSON with keys: action ("BUY"|"SELL"|"SKIP"), confidence (0-100), stopLossPct (number), takeProfitPct (number), riskMultiplier (number), reason (string). STRICT RULES: (1) Never buy a Bullish Order Block or Sweep if Taker CVD is negative or bears outnumber bulls (do not catch falling knives). (2) Only approve BUY/SELL (confidence >= 72) when Sweep/OB/FVG/Trend, Taker CVD, and L2 Orderbook Imbalance all confirm the same direction. (3) If Has Open Position is true, return SKIP unless a major opposite Sweep AND strong opposite CVD reversal occurred (do not exit early on small noise).',
             },
             { role: 'user', content: prompt },
           ],
@@ -603,17 +603,6 @@ async function callGroqSignalAgent(prompt: string): Promise<string> {
 
       if (!res.ok) {
         const text = await res.text();
-        if (res.status === 429) {
-          const retryAfterSec = Number(res.headers.get('retry-after') ?? 0);
-          const isDailyCap = text.toLowerCase().includes('per day') || text.toLowerCase().includes('tpd');
-          const waitMs =
-            Number.isFinite(retryAfterSec) && retryAfterSec > 0
-              ? retryAfterSec * 1000
-              : isDailyCap
-                ? 600_000
-                : 65_000;
-          modelCooldownUntil.set(model, Date.now() + waitMs);
-        }
         throw new Error(`Groq ${model} error ${res.status}: ${text}`);
       }
 
@@ -631,7 +620,7 @@ async function callGroqSignalAgent(prompt: string): Promise<string> {
     }
   }
 
-  throw lastErr ?? new Error('All 3 Groq models are currently cooling down from 429 limits.');
+  throw lastErr ?? new Error('Groq AI call failed');
 }
 
 function parseAiJson(raw: string): {
@@ -704,7 +693,7 @@ export async function evaluateWithGeminiBrain(params: {
     `RSI(14): ${params.tech.rsi14.toFixed(1)} | EMA9: ${params.tech.ema9.toFixed(5)} | EMA21: ${params.tech.ema21.toFixed(5)} | EMA50: ${params.tech.ema50.toFixed(5)}`,
     `MACD Hist: ${params.tech.macdHist.toFixed(6)} | ATR%: ${params.tech.atrPct.toFixed(3)}% | Vol Ratio: ${params.tech.volumeRatio.toFixed(2)}x | Spread: ${params.spreadBps.toFixed(1)} bps`,
     `Account Equity: $${params.equity.toFixed(2)} | DD: ${params.drawdownPct.toFixed(2)}% / Cap ${params.maxDrawdownPct}% | WinRate: ${params.winRatePct.toFixed(1)}%`,
-    `Has Open Position: ${params.hasOpenPosition} | Allow Shorts: ${params.allowShorts} | Default SL/TP: ${params.baseSlPct}% / ${params.baseTpPct}%`,
+    `Has Open Position: ${params.hasOpenPosition} | Allow Shorts: ${params.allowShorts} | Suggested SL/TP: ${quantBaseline.stopLossPct}% / ${quantBaseline.takeProfitPct}%`,
     `Pre-Filter Candidate: ${quantBaseline.action} (${quantBaseline.confidence}% conf) - ${quantBaseline.reason}`,
   ].join('\n');
 
@@ -724,8 +713,8 @@ export async function evaluateWithGeminiBrain(params: {
     return {
       action: action === 'SELL' && !params.hasOpenPosition && !params.allowShorts ? 'SKIP' : action,
       confidence: Math.round(clamp(normalizedConf, 35, 97)),
-      stopLossPct: Number(clamp(Number(parsed.stopLossPct ?? quantBaseline.stopLossPct), 0.6, 5).toFixed(2)),
-      takeProfitPct: Number(clamp(Number(parsed.takeProfitPct ?? quantBaseline.takeProfitPct), 1.2, 12).toFixed(2)),
+      stopLossPct: Number(clamp(Number(parsed.stopLossPct ?? quantBaseline.stopLossPct), 1.4, 5).toFixed(2)),
+      takeProfitPct: Number(clamp(Number(parsed.takeProfitPct ?? quantBaseline.takeProfitPct), 2.8, 12).toFixed(2)),
       riskMultiplier: Number(clamp(Number(parsed.riskMultiplier ?? 1), 0.5, 1.25).toFixed(2)),
       reason: String(parsed.reason || 'Groq AI SMC decision').slice(0, 140),
       source: 'Groq AI',
