@@ -74,6 +74,8 @@ function generateInitialCandles(basePrice: number, volScale: number, count = 60)
 }
 
 interface ExitGuardConfig {
+  breakevenArmPct: number;
+  breakevenBufferPct: number;
   minTrailArmPct: number;
   trailLockFraction: number;
   roundTripFeeBufferPct: number;
@@ -81,8 +83,10 @@ interface ExitGuardConfig {
 }
 
 const DEFAULT_EXIT_GUARD: ExitGuardConfig = {
-  minTrailArmPct: 0.65,
-  trailLockFraction: 0.55,
+  breakevenArmPct: 0.9,
+  breakevenBufferPct: 0.2,
+  minTrailArmPct: 1.35,
+  trailLockFraction: 0.65,
   roundTripFeeBufferPct: 0.14,
   macroRedThresholdPct: -1.5,
 };
@@ -98,10 +102,20 @@ function computeFeeSafeTrailingStop(
     side === 'LONG'
       ? (peakOrTroughPrice - entryPrice) / entryPrice
       : (entryPrice - peakOrTroughPrice) / entryPrice;
-  const minArmRatio = Math.max(cfg.minTrailArmPct / 100, (cfg.roundTripFeeBufferPct * 2.5) / 100);
-  if (moveRatio < minArmRatio) {
+
+  // Stage 1 (+0.90%): move SL to fee-safe breakeven (+0.20%) so winners have room to reach TP
+  if (moveRatio >= cfg.breakevenArmPct / 100 && moveRatio < cfg.minTrailArmPct / 100) {
+    const beRatio = cfg.breakevenBufferPct / 100;
+    return side === 'LONG'
+      ? Math.max(currentSl, entryPrice * (1 + beRatio))
+      : Math.min(currentSl, entryPrice * (1 - beRatio));
+  }
+
+  // Stage 2 (+1.35%+): lock 65% of peak gain (minimum ~+0.88% profit)
+  if (moveRatio < cfg.minTrailArmPct / 100) {
     return currentSl;
   }
+
   const feeRatio = cfg.roundTripFeeBufferPct / 100;
   if (side === 'LONG') {
     const locked = entryPrice + (peakOrTroughPrice - entryPrice) * cfg.trailLockFraction;
@@ -138,7 +152,7 @@ function shouldBlockEntry(params: {
     if (params.rsi <= 28) {
       return { blocked: true, reason: `Sniper guard: SHORT RSI ${params.rsi.toFixed(1)} <= 28` };
     }
-    if (params.btcChangePct >= 1.5) {
+    if (params.btcChangePct >= 0.8) {
       return { blocked: true, reason: `Sniper guard: BTC +${params.btcChangePct.toFixed(1)}% - skip SHORT` };
     }
   }
@@ -172,8 +186,9 @@ const LIQUID_DEFAULT_PAIRS = [
 export class TradingDeskEngine {
   private running = true;
   private startedAt = Date.now();
-  private dataSource: 'okx-live' | 'market-sim' = 'market-sim';
-  private dataSourceMessage = 'Initializing OKX v5 Market Feed...';
+  private dataSource: 'okx-live' | 'market-sim' = 'okx-live';
+  private dataSourceMessage = 'Connecting to OKX v5 Market Feed...';
+  private hasEverSyncedOkx = false;
 
   private selectedInstId = 'BTC-USDT';
   private scansCount = 0;
@@ -228,7 +243,7 @@ export class TradingDeskEngine {
     stopLossPct: 1.25,
     takeProfitPct: 2.5,
     trailingStopEnabled: true,
-    trailingStopPct: 0.65,
+    trailingStopPct: 0.75,
     maxDailyDrawdownPct: 6.5,
     minConfidence: 70,
     cooldownLosses: 2,
@@ -252,7 +267,7 @@ export class TradingDeskEngine {
     instId: 'BTC-USDT',
     symbol: 'BTC',
     confidence: 60,
-    reason: 'SMC + Orderflow screening 5m setups for Groq AI.',
+    reason: 'Syncing live OKX prices before scanning.',
     source: 'Quant Engine',
     price: 94250,
     timestamp: Date.now(),
@@ -396,6 +411,7 @@ export class TradingDeskEngine {
     const res = await fetchOkxPublicTickers(instIds);
 
     if (res.ok && res.data.size > 0) {
+      this.hasEverSyncedOkx = true;
       this.dataSource = 'okx-live';
       this.dataSourceMessage = 'Live OKX Public Market Feed (v5)';
       const now = Date.now();
@@ -459,7 +475,10 @@ export class TradingDeskEngine {
           this.lastCandleFetchByPair.set(this.selectedInstId, Date.now());
         }
       }
-    } else {
+    } else if (this.hasEverSyncedOkx) {
+      this.dataSource = 'okx-live';
+      this.dataSourceMessage = 'Live OKX Feed (reconnecting...)';
+    } else if (Date.now() - this.startedAt > 20_000) {
       this.dataSource = 'market-sim';
       this.dataSourceMessage = res.error
         ? `Local Market Simulator (OKX public feed unreachable: ${res.error.slice(0, 60)})`
@@ -481,7 +500,7 @@ export class TradingDeskEngine {
       const mom = (prevClose - candles[Math.max(0, candles.length - 8)].close) / prevClose;
       const wave = Math.sin(now / 42_000 + def.basePrice) * def.volScale * 0.22;
       const step = wave + mom * 0.08 + (Math.random() - 0.5) * def.volScale * 0.85;
-      const nextPrice = Math.max(def.basePrice * 0.35, prevClose * (1 + step));
+      const nextPrice = Math.max(prevClose * 0.5, prevClose * (1 + step));
 
       if (bucket > last.time) {
         candles.push({
@@ -525,14 +544,16 @@ export class TradingDeskEngine {
       await this.syncLiveMarketData(false);
     }
 
-    if (this.dataSource === 'market-sim') {
+    if (this.dataSource === 'market-sim' && !this.hasEverSyncedOkx) {
       this.advanceSimulatedMarket();
     }
 
     await this.updateOpenPositions();
     this.recordEquityPoint();
 
+    const marketReady = this.hasEverSyncedOkx || now - this.startedAt > 20_000;
     const scanDue =
+      marketReady &&
       this.running &&
       !this.isScanning &&
       now - this.lastScanAt >= Math.max(3000, this.risk.scanIntervalSec * 1000);
@@ -680,7 +701,6 @@ export class TradingDeskEngine {
           ? forcedInstId
           : enabled[this.scanPairIndex++ % enabled.length];
 
-      // Refresh real OKX 5m candles + live L2 Orderbook/CVD/Funding for this pair
       let micro = this.microByPair.get(instId) ?? null;
       if (this.dataSource === 'okx-live') {
         const lastCandleFetch = this.lastCandleFetchByPair.get(instId) ?? 0;
@@ -713,7 +733,6 @@ export class TradingDeskEngine {
       const wins = this.trades.filter((t) => t.win).length;
       const winRatePct = this.trades.length > 0 ? (wins / this.trades.length) * 100 : 0;
 
-      // Step 1: Free SMC + Orderflow pre-filter screens for setups
       const quantDecision = evaluateQuantDecision({
         instId,
         tech,
@@ -732,7 +751,6 @@ export class TradingDeskEngine {
       const groqReady = hasGroqApiKey() && this.canCallGroqToday(isManualScan);
       const gapOk = isManualScan || Date.now() - this.lastGeminiCallAt >= 45_000;
 
-      // Step 2: Only spend Groq AI calls on real SMC/Orderflow setups (or manual Scan)
       const shouldCallGroq =
         groqReady &&
         gapOk &&
@@ -838,7 +856,6 @@ export class TradingDeskEngine {
 
       if (!this.running || this.circuitBreakerActive) return;
 
-      // Require Groq AI approval to open/exit in hybrid-ai / gemini-only when Groq key is set
       const requireGroqApproval = hasGroqApiKey() && this.risk.engineMode !== 'quant-fast';
       if (requireGroqApproval && decision.source !== 'Groq AI') {
         return;
