@@ -103,7 +103,6 @@ function computeFeeSafeTrailingStop(
       ? (peakOrTroughPrice - entryPrice) / entryPrice
       : (entryPrice - peakOrTroughPrice) / entryPrice;
 
-  // Stage 1 (+0.90%): move SL to fee-safe breakeven (+0.20%) so winners have room to reach TP
   if (moveRatio >= cfg.breakevenArmPct / 100 && moveRatio < cfg.minTrailArmPct / 100) {
     const beRatio = cfg.breakevenBufferPct / 100;
     return side === 'LONG'
@@ -111,7 +110,6 @@ function computeFeeSafeTrailingStop(
       : Math.min(currentSl, entryPrice * (1 - beRatio));
   }
 
-  // Stage 2 (+1.35%+): lock 65% of peak gain (minimum ~+0.88% profit)
   if (moveRatio < cfg.minTrailArmPct / 100) {
     return currentSl;
   }
@@ -748,14 +746,20 @@ export class TradingDeskEngine {
 
       const isManualScan = Boolean(forcedInstId);
       const hasCandidate = quantDecision.action === 'BUY' || quantDecision.action === 'SELL';
+      const hasOppositeExitCandidate =
+        openPos !== undefined &&
+        ((openPos.side === 'LONG' && quantDecision.action === 'SELL') ||
+          (openPos.side === 'SHORT' && quantDecision.action === 'BUY'));
+      const canOpenSlot = openPos === undefined && this.positions.length < this.risk.maxOpenPositions;
       const groqReady = hasGroqApiKey() && this.canCallGroqToday(isManualScan);
-      const gapOk = isManualScan || Date.now() - this.lastGeminiCallAt >= 45_000;
+      const gapOk = isManualScan || Date.now() - this.lastGeminiCallAt >= 10_000;
 
       const shouldCallGroq =
         groqReady &&
         gapOk &&
         (this.risk.engineMode === 'gemini-only' ||
-          (this.risk.engineMode === 'hybrid-ai' && (isManualScan || hasCandidate || Boolean(openPos))));
+          (this.risk.engineMode === 'hybrid-ai' &&
+            (isManualScan || (hasCandidate && canOpenSlot) || hasOppositeExitCandidate)));
 
       let decision = quantDecision;
       if (shouldCallGroq) {
