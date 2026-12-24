@@ -452,18 +452,23 @@ export function evaluateQuantDecision(params: {
   const bearSweepReady = smc.liquiditySweep === 'BEAR_SWEEP' && tech.rsi14 >= 36 && orderflowBearOk;
 
   const bullObReady =
+    smc.orderBlockSignal !== 'BEAR_OB_RETEST' &&
+    smc.fvgSignal !== 'BEAR_FVG' &&
     (smc.orderBlockSignal === 'BULL_OB_RETEST' || smc.fvgSignal === 'BULL_FVG') &&
     tech.rsi14 <= 64 &&
     bullCount >= 3 &&
     orderflowBullOk;
 
   const bearObReady =
+    smc.orderBlockSignal !== 'BULL_OB_RETEST' &&
+    smc.fvgSignal !== 'BULL_FVG' &&
     (smc.orderBlockSignal === 'BEAR_OB_RETEST' || smc.fvgSignal === 'BEAR_FVG') &&
     tech.rsi14 >= 34 &&
     bearCount >= 3 &&
     orderflowBearOk;
 
   const bullTrendSetup =
+    smc.orderBlockSignal !== 'BEAR_OB_RETEST' &&
     tech.price > tech.ema50 &&
     tech.ema9 > tech.ema21 &&
     tech.macdHist > 0 &&
@@ -476,6 +481,7 @@ export function evaluateQuantDecision(params: {
     orderflowBullOk;
 
   const bearTrendSetup =
+    smc.orderBlockSignal !== 'BULL_OB_RETEST' &&
     tech.price < tech.ema50 &&
     tech.ema9 < tech.ema21 &&
     tech.macdHist < 0 &&
@@ -507,7 +513,9 @@ export function evaluateQuantDecision(params: {
     const tag = bullSweepReady
       ? 'SMC BULL_SWEEP'
       : bullObReady
-        ? `SMC ${smc.orderBlockSignal !== 'NONE' ? smc.orderBlockSignal : smc.fvgSignal}`
+        ? smc.orderBlockSignal === 'BULL_OB_RETEST'
+          ? 'SMC BULL_OB_RETEST'
+          : 'SMC BULL_FVG'
         : tech.regime;
     reason = `${tag}: ${bullCount}B, CVD ${micro?.takerDeltaPct ?? 0}%, Book ${micro?.orderbookImbalancePct ?? 0}%, RSI ${tech.rsi14.toFixed(1)}.`;
   } else if (bearSweepReady || bearObReady || bearTrendSetup) {
@@ -519,7 +527,9 @@ export function evaluateQuantDecision(params: {
       const tag = bearSweepReady
         ? 'SMC BEAR_SWEEP'
         : bearObReady
-          ? `SMC ${smc.orderBlockSignal !== 'NONE' ? smc.orderBlockSignal : smc.fvgSignal}`
+          ? smc.orderBlockSignal === 'BEAR_OB_RETEST'
+            ? 'SMC BEAR_OB_RETEST'
+            : 'SMC BEAR_FVG'
           : tech.regime;
       reason = `${tag}: ${bearCount}S, CVD ${micro?.takerDeltaPct ?? 0}%, Book ${micro?.orderbookImbalancePct ?? 0}%, RSI ${tech.rsi14.toFixed(1)}.`;
     } else {
@@ -544,21 +554,27 @@ export function evaluateQuantDecision(params: {
   };
 }
 
+// 3 active Groq free-tier text models (100 RPD each = 300/day total)
 const GROQ_MODELS = [
   'openai/gpt-oss-120b',
   'openai/gpt-oss-20b',
-  'llama-3.3-70b-versatile',
-  'llama-3.1-8b-instant',
+  'qwen/qwen3.8-27b',
 ];
 let groqModelIndex = 0;
+const modelCooldownUntil = new Map<string, number>();
 
 async function callGroqSignalAgent(prompt: string): Promise<string> {
   const apiKey = getGroqApiKey();
   if (!apiKey) throw new Error('GROQ_API_KEY is not set');
 
+  const now = Date.now();
   let lastErr: Error | null = null;
+
   for (let attempt = 0; attempt < GROQ_MODELS.length; attempt++) {
     const model = GROQ_MODELS[(groqModelIndex + attempt) % GROQ_MODELS.length];
+    const cooldownEnd = modelCooldownUntil.get(model) ?? 0;
+    if (cooldownEnd > now) continue;
+
     try {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 12_000);
@@ -570,6 +586,7 @@ async function callGroqSignalAgent(prompt: string): Promise<string> {
         },
         body: JSON.stringify({
           model,
+          reasoning_effort: model.startsWith('qwen/') ? 'none' : 'low',
           messages: [
             {
               role: 'system',
@@ -586,6 +603,17 @@ async function callGroqSignalAgent(prompt: string): Promise<string> {
 
       if (!res.ok) {
         const text = await res.text();
+        if (res.status === 429) {
+          const retryAfterSec = Number(res.headers.get('retry-after') ?? 0);
+          const isDailyCap = text.toLowerCase().includes('per day') || text.toLowerCase().includes('tpd');
+          const waitMs =
+            Number.isFinite(retryAfterSec) && retryAfterSec > 0
+              ? retryAfterSec * 1000
+              : isDailyCap
+                ? 600_000
+                : 65_000;
+          modelCooldownUntil.set(model, Date.now() + waitMs);
+        }
         throw new Error(`Groq ${model} error ${res.status}: ${text}`);
       }
 
@@ -603,7 +631,7 @@ async function callGroqSignalAgent(prompt: string): Promise<string> {
     }
   }
 
-  throw lastErr ?? new Error('Groq AI call failed');
+  throw lastErr ?? new Error('All 3 Groq models are currently cooling down from 429 limits.');
 }
 
 function parseAiJson(raw: string): {
