@@ -215,7 +215,6 @@ export function computeTechnicals(candles: Candle[]): TechnicalMetrics {
   const atr = recent.length > 1 ? trSum / (recent.length - 1) : price * 0.004;
   const atrPct = Math.max(0.05, (atr / price) * 100);
 
-  // Use max(forming bar, last completed bar) vs prior 20 completed bars so early-bar ticks don't show 0.25x
   const vols = candles.slice(-22).map((c) => c.volume);
   const currentVol = vols[vols.length - 1] ?? 1;
   const prevCompletedVol = vols[vols.length - 2] ?? currentVol;
