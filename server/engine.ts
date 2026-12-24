@@ -235,14 +235,14 @@ export class TradingDeskEngine {
     tradesPerMinute: 3,
     scanIntervalSec: 8,
     maxOpenPositions: 2,
-    riskPerTradePct: 1.5,
-    maxPositionPct: 35,
+    riskPerTradePct: 2.25,
+    maxPositionPct: 46,
     leverage: 3,
     stopLossPct: 1.25,
     takeProfitPct: 2.5,
     trailingStopEnabled: true,
     trailingStopPct: 0.75,
-    maxDailyDrawdownPct: 6.5,
+    maxDailyDrawdownPct: 7.5,
     minConfidence: 70,
     cooldownLosses: 2,
     cooldownSec: 120,
@@ -342,7 +342,7 @@ export class TradingDeskEngine {
     this.pushFeed({
       type: 'SYSTEM',
       title: 'Trading Desk Initialized',
-      detail: `5m SMC+Orderflow · Groq AI gate (${GROQ_DAILY_AUTO_CAP}/day cap) · SL ${this.risk.stopLossPct}% / TP ${this.risk.takeProfitPct}%`,
+      detail: `5m SMC+Orderflow · 92% max capital across 2 trades · SL ${this.risk.stopLossPct}% / TP ${this.risk.takeProfitPct}%`,
       source: 'Risk Guard',
     });
 
@@ -946,12 +946,16 @@ export class TradingDeskEngine {
     const tpPct = Math.max(0.5, params.takeProfitPct ?? this.risk.takeProfitPct);
     const mult = params.riskMultiplier ?? 1;
 
+    const slotCapPct = Math.min(
+      this.risk.maxPositionPct,
+      Math.floor(92 / Math.max(1, this.risk.maxOpenPositions))
+    );
     const riskUsd = equity * (this.risk.riskPerTradePct / 100) * mult;
     const rawNotional = riskUsd / (slPct / 100);
-    const maxNotional = equity * (this.risk.maxPositionPct / 100) * this.risk.leverage;
+    const maxNotional = equity * (slotCapPct / 100) * this.risk.leverage;
     const sizeUsd = Math.max(
       10,
-      Math.min(rawNotional, maxNotional, this.cashBalance * 0.92 * this.risk.leverage)
+      Math.min(rawNotional, maxNotional, this.cashBalance * 0.94 * this.risk.leverage)
     );
     const marginUsd = sizeUsd / this.risk.leverage;
 
