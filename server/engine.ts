@@ -74,8 +74,6 @@ function generateInitialCandles(basePrice: number, volScale: number, count = 60)
 }
 
 interface ExitGuardConfig {
-  breakevenArmPct: number;
-  breakevenBufferPct: number;
   minTrailArmPct: number;
   trailLockFraction: number;
   roundTripFeeBufferPct: number;
@@ -83,10 +81,8 @@ interface ExitGuardConfig {
 }
 
 const DEFAULT_EXIT_GUARD: ExitGuardConfig = {
-  breakevenArmPct: 0.9,
-  breakevenBufferPct: 0.2,
-  minTrailArmPct: 1.35,
-  trailLockFraction: 0.65,
+  minTrailArmPct: 1.15,
+  trailLockFraction: 0.6,
   roundTripFeeBufferPct: 0.14,
   macroRedThresholdPct: -1.5,
 };
@@ -96,24 +92,17 @@ function computeFeeSafeTrailingStop(
   entryPrice: number,
   peakOrTroughPrice: number,
   currentSl: number,
+  minTrailArmPct = DEFAULT_EXIT_GUARD.minTrailArmPct,
   cfg: ExitGuardConfig = DEFAULT_EXIT_GUARD
 ): number {
   const moveRatio =
     side === 'LONG'
       ? (peakOrTroughPrice - entryPrice) / entryPrice
       : (entryPrice - peakOrTroughPrice) / entryPrice;
-
-  if (moveRatio >= cfg.breakevenArmPct / 100 && moveRatio < cfg.minTrailArmPct / 100) {
-    const beRatio = cfg.breakevenBufferPct / 100;
-    return side === 'LONG'
-      ? Math.max(currentSl, entryPrice * (1 + beRatio))
-      : Math.min(currentSl, entryPrice * (1 - beRatio));
-  }
-
-  if (moveRatio < cfg.minTrailArmPct / 100) {
+  const minArmRatio = Math.max(minTrailArmPct / 100, (cfg.roundTripFeeBufferPct * 2.5) / 100);
+  if (moveRatio < minArmRatio) {
     return currentSl;
   }
-
   const feeRatio = cfg.roundTripFeeBufferPct / 100;
   if (side === 'LONG') {
     const locked = entryPrice + (peakOrTroughPrice - entryPrice) * cfg.trailLockFraction;
@@ -150,7 +139,7 @@ function shouldBlockEntry(params: {
     if (params.rsi <= 28) {
       return { blocked: true, reason: `Sniper guard: SHORT RSI ${params.rsi.toFixed(1)} <= 28` };
     }
-    if (params.btcChangePct >= 0.8) {
+    if (params.btcChangePct >= 1.5) {
       return { blocked: true, reason: `Sniper guard: BTC +${params.btcChangePct.toFixed(1)}% - skip SHORT` };
     }
   }
@@ -235,14 +224,14 @@ export class TradingDeskEngine {
     tradesPerMinute: 3,
     scanIntervalSec: 8,
     maxOpenPositions: 2,
-    riskPerTradePct: 2.25,
-    maxPositionPct: 46,
+    riskPerTradePct: 1.5,
+    maxPositionPct: 35,
     leverage: 3,
     stopLossPct: 1.25,
-    takeProfitPct: 2.5,
+    takeProfitPct: 2.35,
     trailingStopEnabled: true,
-    trailingStopPct: 0.75,
-    maxDailyDrawdownPct: 7.5,
+    trailingStopPct: 0.7,
+    maxDailyDrawdownPct: 6.5,
     minConfidence: 70,
     cooldownLosses: 2,
     cooldownSec: 120,
@@ -342,7 +331,7 @@ export class TradingDeskEngine {
     this.pushFeed({
       type: 'SYSTEM',
       title: 'Trading Desk Initialized',
-      detail: `5m SMC+Orderflow · 92% max capital across 2 trades · SL ${this.risk.stopLossPct}% / TP ${this.risk.takeProfitPct}%`,
+      detail: `5m SMC+Orderflow · Groq AI gate (${GROQ_DAILY_AUTO_CAP}/day cap) · SL ${this.risk.stopLossPct}% / TP ${this.risk.takeProfitPct}%`,
       source: 'Risk Guard',
     });
 
@@ -631,6 +620,8 @@ export class TradingDeskEngine {
       pos.unrealizedPnl = rawRet * pos.sizeUsd;
       pos.unrealizedPnlPct = rawRet * 100 * pos.leverage;
 
+      const minArmPct = Math.max(DEFAULT_EXIT_GUARD.minTrailArmPct, pos.trailingStopPct * 1.6);
+
       if (pos.side === 'LONG') {
         if (pos.markPrice > pos.highestPrice) {
           pos.highestPrice = pos.markPrice;
@@ -639,7 +630,8 @@ export class TradingDeskEngine {
               'LONG',
               pos.entryPrice,
               pos.highestPrice,
-              pos.stopLossPrice
+              pos.stopLossPrice,
+              minArmPct
             );
           }
         }
@@ -659,7 +651,8 @@ export class TradingDeskEngine {
               'SHORT',
               pos.entryPrice,
               pos.lowestPrice,
-              pos.stopLossPrice
+              pos.stopLossPrice,
+              minArmPct
             );
           }
         }
@@ -746,20 +739,14 @@ export class TradingDeskEngine {
 
       const isManualScan = Boolean(forcedInstId);
       const hasCandidate = quantDecision.action === 'BUY' || quantDecision.action === 'SELL';
-      const hasOppositeExitCandidate =
-        openPos !== undefined &&
-        ((openPos.side === 'LONG' && quantDecision.action === 'SELL') ||
-          (openPos.side === 'SHORT' && quantDecision.action === 'BUY'));
-      const canOpenSlot = openPos === undefined && this.positions.length < this.risk.maxOpenPositions;
       const groqReady = hasGroqApiKey() && this.canCallGroqToday(isManualScan);
-      const gapOk = isManualScan || Date.now() - this.lastGeminiCallAt >= 10_000;
+      const gapOk = isManualScan || Date.now() - this.lastGeminiCallAt >= 45_000;
 
       const shouldCallGroq =
         groqReady &&
         gapOk &&
         (this.risk.engineMode === 'gemini-only' ||
-          (this.risk.engineMode === 'hybrid-ai' &&
-            (isManualScan || (hasCandidate && canOpenSlot) || hasOppositeExitCandidate)));
+          (this.risk.engineMode === 'hybrid-ai' && (isManualScan || hasCandidate || Boolean(openPos))));
 
       let decision = quantDecision;
       if (shouldCallGroq) {
@@ -946,16 +933,12 @@ export class TradingDeskEngine {
     const tpPct = Math.max(0.5, params.takeProfitPct ?? this.risk.takeProfitPct);
     const mult = params.riskMultiplier ?? 1;
 
-    const slotCapPct = Math.min(
-      this.risk.maxPositionPct,
-      Math.floor(92 / Math.max(1, this.risk.maxOpenPositions))
-    );
     const riskUsd = equity * (this.risk.riskPerTradePct / 100) * mult;
     const rawNotional = riskUsd / (slPct / 100);
-    const maxNotional = equity * (slotCapPct / 100) * this.risk.leverage;
+    const maxNotional = equity * (this.risk.maxPositionPct / 100) * this.risk.leverage;
     const sizeUsd = Math.max(
       10,
-      Math.min(rawNotional, maxNotional, this.cashBalance * 0.94 * this.risk.leverage)
+      Math.min(rawNotional, maxNotional, this.cashBalance * 0.92 * this.risk.leverage)
     );
     const marginUsd = sizeUsd / this.risk.leverage;
 
@@ -1035,7 +1018,9 @@ export class TradingDeskEngine {
 
     this.positions.unshift(position);
     this.tradeTimestamps.push(Date.now());
-    this.selectedInstId = params.instId;
+    if (params.source === 'Manual') {
+      this.selectedInstId = params.instId;
+    }
 
     this.pushFeed({
       type: params.side === 'LONG' ? 'BUY' : 'SELL',
