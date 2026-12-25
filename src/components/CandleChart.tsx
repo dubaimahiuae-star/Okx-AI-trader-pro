@@ -119,7 +119,7 @@ export function CandleChart({ candles, position, trades, instId, currentPrice }:
 
     const pairTrades = trades.filter((t) => t.instId === instId).slice(0, 12);
     pairTrades.forEach((tr) => {
-      const idx = candles.findIndex((c) => Math.abs(c.time - tr.closedAt) < 90_000);
+      const idx = candles.findIndex((c) => Math.abs(c.time - tr.closedAt) < 300_000);
       if (idx === -1) return;
       const x = padLeft + idx * stepX + stepX / 2;
       const y = yFor(tr.exitPrice);
@@ -186,7 +186,7 @@ export function CandleChart({ candles, position, trades, instId, currentPrice }:
 
     if (hoverIdx !== null && candles[hoverIdx]) {
       const x = padLeft + hoverIdx * stepX + stepX / 2;
-      ctx.strokeStyle = 'rgba(34, 211, 238, 0.45)';
+      ctx.strokeStyle = 'rgba(34, 211, 238, 0.55)';
       ctx.lineWidth = 1;
       ctx.setLineDash([2, 2]);
       ctx.beginPath();
@@ -196,6 +196,15 @@ export function CandleChart({ candles, position, trades, instId, currentPrice }:
       ctx.setLineDash([]);
     }
   }, [candles, size, position, trades, instId, currentPrice, hoverIdx]);
+
+  const updateHoverFromClientX = (clientX: number, target: HTMLDivElement) => {
+    const rect = target.getBoundingClientRect();
+    const x = clientX - rect.left - 10;
+    const chartW = Math.max(1, rect.width - 88);
+    const idx = Math.floor((x / chartW) * candles.length);
+    if (idx >= 0 && idx < candles.length) setHoverIdx(idx);
+    else setHoverIdx(null);
+  };
 
   const hoveredCandle = hoverIdx !== null ? candles[hoverIdx] : candles[candles.length - 1];
 
@@ -227,16 +236,17 @@ export function CandleChart({ candles, position, trades, instId, currentPrice }:
 
       <div
         ref={containerRef}
+        style={{ touchAction: 'pan-y' }}
         className="relative flex-1 w-full min-h-[245px] cursor-crosshair"
-        onMouseMove={(e) => {
-          const rect = e.currentTarget.getBoundingClientRect();
-          const x = e.clientX - rect.left - 10;
-          const chartW = Math.max(1, rect.width - 86);
-          const idx = Math.floor((x / chartW) * candles.length);
-          if (idx >= 0 && idx < candles.length) setHoverIdx(idx);
-          else setHoverIdx(null);
-        }}
+        onMouseMove={(e) => updateHoverFromClientX(e.clientX, e.currentTarget)}
         onMouseLeave={() => setHoverIdx(null)}
+        onTouchStart={(e) => {
+          if (e.touches[0]) updateHoverFromClientX(e.touches[0].clientX, e.currentTarget);
+        }}
+        onTouchMove={(e) => {
+          if (e.touches[0]) updateHoverFromClientX(e.touches[0].clientX, e.currentTarget);
+        }}
+        onTouchEnd={() => setHoverIdx(null)}
       >
         <canvas ref={canvasRef} className="block w-full h-full" />
       </div>
