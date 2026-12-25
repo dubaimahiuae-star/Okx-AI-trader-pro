@@ -77,14 +77,12 @@ interface ExitGuardConfig {
   minTrailArmPct: number;
   trailLockFraction: number;
   roundTripFeeBufferPct: number;
-  macroRedThresholdPct: number;
 }
 
 const DEFAULT_EXIT_GUARD: ExitGuardConfig = {
   minTrailArmPct: 1.15,
   trailLockFraction: 0.6,
   roundTripFeeBufferPct: 0.14,
-  macroRedThresholdPct: -1.5,
 };
 
 function computeFeeSafeTrailingStop(
@@ -114,61 +112,23 @@ function computeFeeSafeTrailingStop(
   return Math.min(currentSl, locked, feeCeiling);
 }
 
+// Independent per-coin guard (no BTC/ETH directional blocking)
 function shouldBlockEntry(params: {
   side: 'LONG' | 'SHORT';
   rsi: number;
   spreadBps: number;
-  btcChangePct: number;
-  ethChangePct: number;
-  isMemeOrHighBeta: boolean;
 }): { blocked: boolean; reason: string } {
   if (params.spreadBps > 10) {
     return { blocked: true, reason: `Sniper guard: spread ${params.spreadBps.toFixed(1)} bps > 10` };
   }
-  if (params.side === 'LONG') {
-    if (params.rsi >= 68) {
-      return { blocked: true, reason: `Sniper guard: LONG RSI ${params.rsi.toFixed(1)} >= 68` };
-    }
-    const macroRed =
-      params.btcChangePct <= DEFAULT_EXIT_GUARD.macroRedThresholdPct &&
-      params.ethChangePct <= DEFAULT_EXIT_GUARD.macroRedThresholdPct;
-    if (macroRed && params.isMemeOrHighBeta) {
-      return { blocked: true, reason: 'Sniper guard: BTC & ETH red - skip high-beta LONG' };
-    }
-  } else {
-    if (params.rsi <= 28) {
-      return { blocked: true, reason: `Sniper guard: SHORT RSI ${params.rsi.toFixed(1)} <= 28` };
-    }
-    if (params.btcChangePct >= 1.5) {
-      return { blocked: true, reason: `Sniper guard: BTC +${params.btcChangePct.toFixed(1)}% - skip SHORT` };
-    }
+  if (params.side === 'LONG' && params.rsi >= 68) {
+    return { blocked: true, reason: `Sniper guard: LONG RSI ${params.rsi.toFixed(1)} >= 68` };
+  }
+  if (params.side === 'SHORT' && params.rsi <= 28) {
+    return { blocked: true, reason: `Sniper guard: SHORT RSI ${params.rsi.toFixed(1)} <= 28` };
   }
   return { blocked: false, reason: '' };
 }
-
-const HIGH_BETA_PAIRS = new Set([
-  'DOGE-USDT',
-  'BONK-USDT',
-  'BOME-USDT',
-  'AIXBT-USDT',
-  'ACT-USDT',
-  'APE-USDT',
-]);
-
-const LIQUID_DEFAULT_PAIRS = [
-  'BTC-USDT',
-  'ETH-USDT',
-  'SOL-USDT',
-  'XRP-USDT',
-  'DOGE-USDT',
-  'SUI-USDT',
-  'AVAX-USDT',
-  'ADA-USDT',
-  'ARB-USDT',
-  'APT-USDT',
-  'AAVE-USDT',
-  'ENA-USDT',
-];
 
 export class TradingDeskEngine {
   private running = true;
@@ -224,9 +184,9 @@ export class TradingDeskEngine {
     startingCapital: 120,
     tradesPerMinute: 3,
     scanIntervalSec: 8,
-    maxOpenPositions: 2,
+    maxOpenPositions: 3,
     riskPerTradePct: 1.5,
-    maxPositionPct: 35,
+    maxPositionPct: 30,
     leverage: 3,
     stopLossPct: 1.25,
     takeProfitPct: 2.35,
@@ -239,7 +199,7 @@ export class TradingDeskEngine {
     engineMode: 'hybrid-ai',
     executionMode: 'paper',
     allowShorts: true,
-    enabledPairs: LIQUID_DEFAULT_PAIRS,
+    enabledPairs: WATCH_PAIRS.map((p) => p.instId),
   };
 
   private tickers: Map<string, MarketTicker> = new Map();
@@ -332,7 +292,7 @@ export class TradingDeskEngine {
     this.pushFeed({
       type: 'SYSTEM',
       title: 'Trading Desk Initialized',
-      detail: `5m SMC+Orderflow · Groq AI Peak Exit + Entry (${GROQ_DAILY_AUTO_CAP}/day cap)`,
+      detail: `All ${WATCH_PAIRS.length} pairs active · 5m SMC+Orderflow · Groq AI Peak Exit + Entry`,
       source: 'Risk Guard',
     });
 
@@ -758,7 +718,6 @@ export class TradingDeskEngine {
       const isManualScan = Boolean(forcedInstId);
       const hasCandidate = !openPos && (quantDecision.action === 'BUY' || quantDecision.action === 'SELL');
 
-      // Only trigger AI Exit check when open trade is >= +2.8% ROE and shows exhaustion or >= +4% ROE
       const openNeedsPeakExitCheck = Boolean(
         openPos &&
           openPos.unrealizedPnlPct >= 2.8 &&
@@ -899,7 +858,6 @@ export class TradingDeskEngine {
         const oppositeSignal =
           (openPos.side === 'LONG' && decision.action === 'SELL') ||
           (openPos.side === 'SHORT' && decision.action === 'BUY');
-        // Never allow AI_EXIT on flat/losing trades (< +2.7% ROE) — let Fixed SL manage losers
         if (oppositeSignal && openPos.unrealizedPnlPct >= 2.7 && decision.confidence >= this.risk.minConfidence) {
           await this.closePosition(openPos.id, 'AI_EXIT');
         }
@@ -914,15 +872,10 @@ export class TradingDeskEngine {
         if (this.getTradesInLastMinute() >= this.risk.tradesPerMinute) return;
         if (decision.confidence < this.risk.minConfidence) return;
 
-        const btcChangePct = this.tickers.get('BTC-USDT')?.changePct24h ?? 0;
-        const ethChangePct = this.tickers.get('ETH-USDT')?.changePct24h ?? 0;
         const guard = shouldBlockEntry({
           side,
           rsi: tech.rsi14,
           spreadBps: ticker.spreadBps,
-          btcChangePct,
-          ethChangePct,
-          isMemeOrHighBeta: HIGH_BETA_PAIRS.has(instId),
         });
         if (guard.blocked) {
           this.pushFeed({
