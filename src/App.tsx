@@ -123,6 +123,8 @@ export default function App() {
   };
 
   const handleSelectPair = async (instId: string) => {
+    // Optimistically update local selected pair immediately so UI feels instant
+    setState((prev) => (prev ? { ...prev, selectedInstId: instId } : prev));
     await fetch('https://okx-ai-trader-pro.onrender.com/api/pair/select', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -701,11 +703,20 @@ export default function App() {
         <section className="grid grid-cols-1 lg:grid-cols-12 gap-3 flex-1 items-stretch">
           <div className="lg:col-span-8 astra-card rounded-xl flex flex-col overflow-hidden min-h-[360px]">
             <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 border-b border-[#182232]">
-              <div className="flex items-center gap-2.5 font-mono text-xs tabular-nums min-w-0">
-                <span className="font-bold text-[#E6EDF5] text-[13px]">
-                  {selectedTicker?.instId ?? state.selectedInstId}
-                </span>
-                <span className="text-[#64748B]">1m</span>
+              <div className="flex items-center gap-2 font-mono text-xs tabular-nums min-w-0">
+                <select
+                  aria-label="Select trading pair"
+                  value={state.selectedInstId}
+                  onChange={(e) => void handleSelectPair(e.target.value)}
+                  className="bg-[#060A11] border border-[#1E2B3D] rounded-md px-2 py-1 font-bold text-[#E6EDF5] text-[12px] focus:outline-none focus:border-[#22D3EE] cursor-pointer"
+                >
+                  {state.tickers.map((t) => (
+                    <option key={t.instId} value={t.instId}>
+                      {t.instId}
+                    </option>
+                  ))}
+                </select>
+                <span className="text-[#64748B]">5m</span>
                 <span className="font-bold text-[#22D3EE]">
                   ${formatPrice(selectedTicker?.price ?? 0)}
                 </span>
@@ -759,7 +770,7 @@ export default function App() {
               {lowerTab === 'equity' && <EquityChart points={state.equityCurve} stats={stats} />}
 
               {lowerTab === 'positions' && (
-                <div className="flex-1 overflow-x-auto px-4 pb-3">
+                <div className="flex-1 overflow-x-auto px-3 pb-3">
                   {state.positions.length === 0 ? (
                     <div className="h-[240px] flex flex-col items-center justify-center text-center gap-2 text-xs text-[#7C8EA6]">
                       <div className="font-semibold text-[#E6EDF5]">No active positions open</div>
@@ -778,14 +789,14 @@ export default function App() {
                     <table className="w-full text-left border-collapse font-mono text-[11px] tabular-nums">
                       <thead>
                         <tr className="border-b border-[#1A2536] text-[#64748B]">
-                          <th className="py-2 font-medium">Pair</th>
-                          <th className="py-2 font-medium">Side</th>
-                          <th className="py-2 font-medium text-right">Size</th>
-                          <th className="py-2 font-medium text-right">Entry</th>
-                          <th className="py-2 font-medium text-right">Mark</th>
-                          <th className="py-2 font-medium text-right">SL / TP</th>
-                          <th className="py-2 font-medium text-right">Unreal. PnL</th>
-                          <th className="py-2 font-medium text-right">Action</th>
+                          <th className="py-2 px-2.5 font-medium whitespace-nowrap">Pair</th>
+                          <th className="py-2 px-2.5 font-medium whitespace-nowrap">Side</th>
+                          <th className="py-2 px-2.5 font-medium text-right whitespace-nowrap">Size</th>
+                          <th className="py-2 px-2.5 font-medium text-right whitespace-nowrap">Entry</th>
+                          <th className="py-2 px-2.5 font-medium text-right whitespace-nowrap">Mark</th>
+                          <th className="py-2 px-2.5 font-medium text-right whitespace-nowrap">SL / TP</th>
+                          <th className="py-2 px-2.5 font-medium text-right whitespace-nowrap">Unreal. PnL</th>
+                          <th className="py-2 px-2.5 font-medium text-right whitespace-nowrap">Action</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -793,30 +804,41 @@ export default function App() {
                           <tr
                             key={p.id}
                             className="border-b border-[#131C2B] hover:bg-[#0D1420] cursor-pointer"
-                            onClick={() => handleSelectPair(p.instId)}
+                            onClick={() => {
+                              void handleSelectPair(p.instId);
+                              setLowerTab('candles');
+                            }}
                           >
-                            <td className="py-2.5 font-bold text-[#E6EDF5]">{p.instId}</td>
+                            <td className="py-2.5 px-2.5 font-bold text-[#E6EDF5] whitespace-nowrap">
+                              {p.instId}
+                            </td>
                             <td
-                              className={`py-2.5 font-bold ${
+                              className={`py-2.5 px-2.5 font-bold whitespace-nowrap ${
                                 p.side === 'LONG' ? 'text-[#10B981]' : 'text-[#F43F5E]'
                               }`}
                             >
                               {p.side} {p.leverage}x
                             </td>
-                            <td className="py-2.5 text-right">${p.sizeUsd.toFixed(0)}</td>
-                            <td className="py-2.5 text-right">{formatPrice(p.entryPrice)}</td>
-                            <td className="py-2.5 text-right">{formatPrice(p.markPrice)}</td>
-                            <td className="py-2.5 text-right text-[#7C8EA6]">
+                            <td className="py-2.5 px-2.5 text-right whitespace-nowrap">
+                              ${p.sizeUsd.toFixed(0)}
+                            </td>
+                            <td className="py-2.5 px-2.5 text-right whitespace-nowrap">
+                              {formatPrice(p.entryPrice)}
+                            </td>
+                            <td className="py-2.5 px-2.5 text-right whitespace-nowrap">
+                              {formatPrice(p.markPrice)}
+                            </td>
+                            <td className="py-2.5 px-2.5 text-right text-[#7C8EA6] whitespace-nowrap">
                               {formatPrice(p.stopLossPrice)} / {formatPrice(p.takeProfitPrice)}
                             </td>
                             <td
-                              className={`py-2.5 text-right font-bold ${
+                              className={`py-2.5 px-2.5 text-right font-bold whitespace-nowrap ${
                                 p.unrealizedPnl >= 0 ? 'text-[#10B981]' : 'text-[#F43F5E]'
                               }`}
                             >
                               {formatUsd(p.unrealizedPnl, true)} ({p.unrealizedPnlPct.toFixed(2)}%)
                             </td>
-                            <td className="py-2.5 text-right">
+                            <td className="py-2.5 px-2.5 text-right whitespace-nowrap">
                               <button
                                 onClick={(e) => {
                                   e.stopPropagation();
@@ -837,8 +859,8 @@ export default function App() {
               )}
 
               {lowerTab === 'history' && (
-                <div className="flex-1 flex flex-col px-4 pb-3">
-                  <div className="flex items-center justify-between pb-2">
+                <div className="flex-1 flex flex-col px-3 pb-3">
+                  <div className="flex items-center justify-between px-1 pb-2">
                     <span className="text-[11px] font-mono text-[#7C8EA6]">
                       {stats.wins} wins · {stats.losses} losses · Net {formatUsd(stats.realizedPnl, true)}
                     </span>
@@ -860,41 +882,56 @@ export default function App() {
                       <table className="w-full text-left border-collapse font-mono text-[11px] tabular-nums">
                         <thead className="sticky top-0 bg-[#0A0F17]">
                           <tr className="border-b border-[#1A2536] text-[#64748B]">
-                            <th className="py-2 font-medium">Time</th>
-                            <th className="py-2 font-medium">Pair</th>
-                            <th className="py-2 font-medium">Side</th>
-                            <th className="py-2 font-medium text-right">Entry → Exit</th>
-                            <th className="py-2 font-medium text-right">PnL</th>
-                            <th className="py-2 font-medium">Exit</th>
-                            <th className="py-2 font-medium">Engine</th>
-                            <th className="py-2 font-medium text-right">TG</th>
+                            <th className="py-2 px-2.5 font-medium whitespace-nowrap">Time</th>
+                            <th className="py-2 px-2.5 font-medium whitespace-nowrap">Pair</th>
+                            <th className="py-2 px-2.5 font-medium whitespace-nowrap">Side</th>
+                            <th className="py-2 px-2.5 font-medium text-right whitespace-nowrap">Entry → Exit</th>
+                            <th className="py-2 px-2.5 font-medium text-right whitespace-nowrap">PnL</th>
+                            <th className="py-2 px-2.5 font-medium whitespace-nowrap">Exit</th>
+                            <th className="py-2 px-2.5 font-medium whitespace-nowrap">Engine</th>
+                            <th className="py-2 px-2.5 font-medium text-right whitespace-nowrap">TG</th>
                           </tr>
                         </thead>
                         <tbody>
                           {state.trades.map((tr) => (
-                            <tr key={tr.id} className="border-b border-[#131C2B] hover:bg-[#0D1420]">
-                              <td className="py-2 text-[#64748B]">{formatClock(tr.closedAt)}</td>
-                              <td className="py-2 font-bold text-[#E6EDF5]">{tr.symbol}</td>
+                            <tr
+                              key={tr.id}
+                              onClick={() => {
+                                void handleSelectPair(tr.instId);
+                                setLowerTab('candles');
+                              }}
+                              className="border-b border-[#131C2B] hover:bg-[#0D1420] cursor-pointer"
+                            >
+                              <td className="py-2 px-2.5 text-[#64748B] whitespace-nowrap">
+                                {formatClock(tr.closedAt)}
+                              </td>
+                              <td className="py-2 px-2.5 font-bold text-[#E6EDF5] whitespace-nowrap">
+                                {tr.symbol}
+                              </td>
                               <td
-                                className={`py-2 font-bold ${
+                                className={`py-2 px-2.5 font-bold whitespace-nowrap ${
                                   tr.side === 'LONG' ? 'text-[#10B981]' : 'text-[#F43F5E]'
                                 }`}
                               >
                                 {tr.side}
                               </td>
-                              <td className="py-2 text-right text-[#7C8EA6]">
+                              <td className="py-2 px-2.5 text-right text-[#7C8EA6] whitespace-nowrap">
                                 {formatPrice(tr.entryPrice)} → {formatPrice(tr.exitPrice)}
                               </td>
                               <td
-                                className={`py-2 text-right font-bold ${
+                                className={`py-2 px-2.5 text-right font-bold whitespace-nowrap ${
                                   tr.win ? 'text-[#10B981]' : 'text-[#F43F5E]'
                                 }`}
                               >
                                 {formatUsd(tr.pnlUsd, true)}
                               </td>
-                              <td className="py-2 text-[#7C8EA6]">{tr.exitReason.replace('_', ' ')}</td>
-                              <td className="py-2 text-[#22D3EE]">{tr.source}</td>
-                              <td className="py-2 text-right">
+                              <td className="py-2 px-2.5 text-[#7C8EA6] whitespace-nowrap">
+                                {tr.exitReason.replace('_', ' ')}
+                              </td>
+                              <td className="py-2 px-2.5 text-[#22D3EE] whitespace-nowrap">
+                                {tr.source}
+                              </td>
+                              <td className="py-2 px-2.5 text-right whitespace-nowrap">
                                 <span
                                   className={
                                     tr.telegramStatus === 'sent'
