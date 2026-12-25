@@ -544,8 +544,9 @@ export function evaluateQuantDecision(params: {
     }
   }
 
-  const stopLossPct = Number(clamp(Math.max(baseSlPct, tech.atrPct * 2.2, 1.6), 1.4, 4.5).toFixed(2));
-  const takeProfitPct = Number(clamp(Math.max(baseTpPct, stopLossPct * 2.0), 2.8, 10.0).toFixed(2));
+  // Realistic 5m targets: SL 1.25%–3.5%, TP 2.1%–6.5% (1.75x SL)
+  const stopLossPct = Number(clamp(Math.max(baseSlPct, tech.atrPct * 2.2, 1.25), 1.1, 3.5).toFixed(2));
+  const takeProfitPct = Number(clamp(Math.max(baseTpPct, stopLossPct * 1.75), 2.1, 6.5).toFixed(2));
 
   return {
     action,
@@ -559,7 +560,6 @@ export function evaluateQuantDecision(params: {
   };
 }
 
-// Active Groq 2026 Developer/Free Models (llama-3.1-8b-instant & llama-3.3-70b-versatile were deprecated Aug 2026)
 const GROQ_MODELS = [
   'openai/gpt-oss-20b',
   'openai/gpt-oss-120b',
@@ -590,7 +590,7 @@ async function callGroqSignalAgent(prompt: string): Promise<string> {
             {
               role: 'system',
               content:
-                'You are an institutional Smart-Money & Orderflow crypto trader. Return ONLY valid JSON with keys: action ("BUY"|"SELL"|"SKIP"), confidence (0-100), stopLossPct (number), takeProfitPct (number), riskMultiplier (number), reason (string). STRICT RULES: (1) Never buy a Bullish Order Block or Sweep if Taker CVD is negative or bears outnumber bulls. (2) Only approve BUY/SELL (confidence >= 72) when Sweep/OB/FVG/Trend, Taker CVD, and L2 Orderbook Imbalance all confirm the same direction. (3) If Has Open Position is true, return SKIP unless a major opposite Sweep AND strong opposite CVD reversal occurred.',
+                'You are an institutional Smart-Money & Orderflow crypto trader. Return ONLY valid JSON with keys: action ("BUY"|"SELL"|"SKIP"), confidence (0-100), stopLossPct (number), takeProfitPct (number), riskMultiplier (number), reason (string). STRICT RULES: (1) Never buy a Bullish Order Block or Sweep if Taker CVD is negative or bears outnumber bulls. (2) Only approve BUY/SELL (confidence >= 72) when Sweep/OB/FVG/Trend, Taker CVD, and L2 Orderbook Imbalance all confirm the same direction. (3) Keep takeProfitPct realistic for 5m swings (1.75x to 2.0x stopLossPct, typically 2.1% to 3.0%). (4) If Has Open Position is true, return SKIP unless a major opposite Sweep AND strong opposite CVD reversal occurred.',
             },
             { role: 'user', content: prompt },
           ],
@@ -714,8 +714,8 @@ export async function evaluateWithGeminiBrain(params: {
     return {
       action: action === 'SELL' && !params.hasOpenPosition && !params.allowShorts ? 'SKIP' : action,
       confidence: Math.round(clamp(normalizedConf, 35, 97)),
-      stopLossPct: Number(clamp(Number(parsed.stopLossPct ?? quantBaseline.stopLossPct), 1.4, 5).toFixed(2)),
-      takeProfitPct: Number(clamp(Number(parsed.takeProfitPct ?? quantBaseline.takeProfitPct), 2.8, 12).toFixed(2)),
+      stopLossPct: Number(clamp(Number(parsed.stopLossPct ?? quantBaseline.stopLossPct), 1.1, 4.0).toFixed(2)),
+      takeProfitPct: Number(clamp(Number(parsed.takeProfitPct ?? quantBaseline.takeProfitPct), 2.0, 8.0).toFixed(2)),
       riskMultiplier: Number(clamp(Number(parsed.riskMultiplier ?? 1), 0.5, 1.25).toFixed(2)),
       reason: String(parsed.reason || 'Groq AI SMC decision').slice(0, 140),
       source: 'Groq AI',
