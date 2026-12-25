@@ -194,6 +194,7 @@ export class TradingDeskEngine {
   private lastScanAt = 0;
   private isScanning = false;
   private lastCandleFetchByPair: Map<string, number> = new Map();
+  private lastOpenCheckByPair: Map<string, number> = new Map();
   private microByPair: Map<string, OkxMicrostructure> = new Map();
 
   private okxCreds: OkxCredentials = {
@@ -331,7 +332,7 @@ export class TradingDeskEngine {
     this.pushFeed({
       type: 'SYSTEM',
       title: 'Trading Desk Initialized',
-      detail: `5m SMC+Orderflow · Groq AI gate (${GROQ_DAILY_AUTO_CAP}/day cap) · SL ${this.risk.stopLossPct}% / TP ${this.risk.takeProfitPct}%`,
+      detail: `5m SMC+Orderflow · Groq AI Peak Exit + Entry (${GROQ_DAILY_AUTO_CAP}/day cap)`,
       source: 'Risk Guard',
     });
 
@@ -678,6 +679,18 @@ export class TradingDeskEngine {
     return this.tradeTimestamps.length;
   }
 
+  private findProfitableOpenPositionToCheck(): string | undefined {
+    const now = Date.now();
+    for (const pos of this.positions) {
+      if (pos.unrealizedPnlPct < 2.8) continue;
+      const lastCheck = this.lastOpenCheckByPair.get(pos.instId) ?? 0;
+      if (now - lastCheck >= 32_000) {
+        return pos.instId;
+      }
+    }
+    return undefined;
+  }
+
   public async runAiScanCycle(forcedInstId?: string): Promise<void> {
     if (this.isScanning) return;
     this.isScanning = true;
@@ -687,16 +700,21 @@ export class TradingDeskEngine {
     try {
       const enabled =
         this.risk.enabledPairs.length > 0 ? this.risk.enabledPairs : WATCH_PAIRS.map((p) => p.instId);
+      const priorityOpenInstId = !forcedInstId ? this.findProfitableOpenPositionToCheck() : undefined;
       const instId =
         forcedInstId && this.tickers.has(forcedInstId)
           ? forcedInstId
-          : enabled[this.scanPairIndex++ % enabled.length];
+          : priorityOpenInstId ?? enabled[this.scanPairIndex++ % enabled.length];
 
       let micro = this.microByPair.get(instId) ?? null;
       if (this.dataSource === 'okx-live') {
         const lastCandleFetch = this.lastCandleFetchByPair.get(instId) ?? 0;
         const needCandles = Date.now() - lastCandleFetch >= 60_000;
-        const needMicro = !micro || Date.now() - micro.fetchedAt >= 20_000 || Boolean(forcedInstId);
+        const needMicro =
+          !micro ||
+          Date.now() - micro.fetchedAt >= 20_000 ||
+          Boolean(forcedInstId) ||
+          Boolean(priorityOpenInstId);
 
         const [candleRes, microRes] = await Promise.all([
           needCandles ? fetchOkxCandles(instId, CANDLE_BAR, 60) : Promise.resolve(null),
@@ -738,20 +756,43 @@ export class TradingDeskEngine {
       });
 
       const isManualScan = Boolean(forcedInstId);
-      const hasCandidate = quantDecision.action === 'BUY' || quantDecision.action === 'SELL';
+      const hasCandidate = !openPos && (quantDecision.action === 'BUY' || quantDecision.action === 'SELL');
+
+      // Only trigger AI Exit check when open trade is >= +2.8% ROE and shows exhaustion or >= +4% ROE
+      const openNeedsPeakExitCheck = Boolean(
+        openPos &&
+          openPos.unrealizedPnlPct >= 2.8 &&
+          ((openPos.side === 'LONG' &&
+            ((micro?.takerDeltaPct ?? 0) <= -2 ||
+              tech.rsi14 >= 62 ||
+              tech.smc.liquiditySweep === 'BEAR_SWEEP' ||
+              tech.smc.orderBlockSignal === 'BEAR_OB_RETEST' ||
+              openPos.unrealizedPnlPct >= 4.0)) ||
+            (openPos.side === 'SHORT' &&
+              ((micro?.takerDeltaPct ?? 0) >= 2 ||
+                tech.rsi14 <= 38 ||
+                tech.smc.liquiditySweep === 'BULL_SWEEP' ||
+                tech.smc.orderBlockSignal === 'BULL_OB_RETEST' ||
+                openPos.unrealizedPnlPct >= 4.0)))
+      );
+
       const groqReady = hasGroqApiKey() && this.canCallGroqToday(isManualScan);
-      const gapOk = isManualScan || Date.now() - this.lastGeminiCallAt >= 45_000;
+      const gapOk = isManualScan || openNeedsPeakExitCheck || Date.now() - this.lastGeminiCallAt >= 45_000;
 
       const shouldCallGroq =
         groqReady &&
         gapOk &&
         (this.risk.engineMode === 'gemini-only' ||
-          (this.risk.engineMode === 'hybrid-ai' && (isManualScan || hasCandidate || Boolean(openPos))));
+          (this.risk.engineMode === 'hybrid-ai' &&
+            (isManualScan || hasCandidate || openNeedsPeakExitCheck)));
 
       let decision = quantDecision;
       if (shouldCallGroq) {
         this.lastGeminiCallAt = Date.now();
         this.groqCallsToday += 1;
+        if (openPos) {
+          this.lastOpenCheckByPair.set(instId, Date.now());
+        }
         const recent = this.trades
           .slice(0, 5)
           .map((t) => `${t.symbol} ${t.side} ${t.pnlUsd >= 0 ? '+' : ''}${t.pnlUsd.toFixed(2)}`)
@@ -768,6 +809,8 @@ export class TradingDeskEngine {
           winRatePct,
           recentTradesSummary: recent || 'No closed trades yet',
           hasOpenPosition: Boolean(openPos),
+          openPositionSide: openPos?.side,
+          openPositionRoePct: openPos?.unrealizedPnlPct,
           allowShorts: this.risk.allowShorts,
           baseSlPct: this.risk.stopLossPct,
           baseTpPct: this.risk.takeProfitPct,
@@ -856,7 +899,8 @@ export class TradingDeskEngine {
         const oppositeSignal =
           (openPos.side === 'LONG' && decision.action === 'SELL') ||
           (openPos.side === 'SHORT' && decision.action === 'BUY');
-        if (oppositeSignal && decision.confidence >= this.risk.minConfidence) {
+        // Never allow AI_EXIT on flat/losing trades (< +2.7% ROE) — let Fixed SL manage losers
+        if (oppositeSignal && openPos.unrealizedPnlPct >= 2.7 && decision.confidence >= this.risk.minConfidence) {
           await this.closePosition(openPos.id, 'AI_EXIT');
         }
         return;
@@ -1107,6 +1151,7 @@ export class TradingDeskEngine {
     this.cashBalance = Math.max(0, this.cashBalance + pos.marginUsd + netPnl);
     this.realizedPnl += netPnl;
     this.positions.splice(idx, 1);
+    this.lastOpenCheckByPair.delete(pos.instId);
 
     const win = netPnl >= 0;
     if (win) {
@@ -1294,6 +1339,7 @@ export class TradingDeskEngine {
     this.positions = [];
     this.trades = [];
     this.tradeTimestamps = [];
+    this.lastOpenCheckByPair.clear();
     this.consecutiveLosses = 0;
     this.cooldownUntil = 0;
     this.circuitBreakerActive = false;
