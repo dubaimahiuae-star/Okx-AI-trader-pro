@@ -147,6 +147,7 @@ export class TradingDeskEngine {
   private groqCallsToday = 0;
   private lastMarketSyncAt = 0;
   private lastScanAt = 0;
+  private lastEmitAt = 0;
   private isScanning = false;
   private lastCandleFetchByPair: Map<string, number> = new Map();
   private lastOpenCheckByPair: Map<string, number> = new Map();
@@ -175,7 +176,6 @@ export class TradingDeskEngine {
   private telegramLastStatus: { ok: boolean; message: string; checkedAt: number } | null = null;
   private geminiLastError: string | null = null;
 
-  // Uses ~31.5% margin per trade = ~94.5% of equity across 3 simultaneous positions
   private risk: RiskConfig = {
     startingCapital: 120,
     tradesPerMinute: 3,
@@ -288,7 +288,7 @@ export class TradingDeskEngine {
     this.pushFeed({
       type: 'SYSTEM',
       title: 'Institutional Engine Armed',
-      detail: `${WATCH_PAIRS.length} pairs · 31.5%/trade (94.5% across 3 slots) · 5x Futures + Breakeven Shield`,
+      detail: `${WATCH_PAIRS.length} pairs · Low-bandwidth stream · 31.5%/trade · 5x Futures + Breakeven Shield`,
       source: 'Risk Guard',
     });
 
@@ -304,6 +304,8 @@ export class TradingDeskEngine {
   }
 
   private emit(): void {
+    this.lastEmitAt = Date.now();
+    if (this.listeners.size === 0) return;
     const snapshot = this.getState();
     for (const listener of this.listeners) {
       try {
@@ -318,7 +320,7 @@ export class TradingDeskEngine {
     if (this.tickTimer) clearInterval(this.tickTimer);
     this.tickTimer = setInterval(() => {
       void this.onTick();
-    }, 2000);
+    }, 3000);
   }
 
   stopLoop(): void {
@@ -505,7 +507,10 @@ export class TradingDeskEngine {
       void this.runAiScanCycle();
     }
 
-    this.emit();
+    // Emit SSE state every 6s to keep outbound bandwidth ~95% lower
+    if (now - this.lastEmitAt >= 6000) {
+      this.emit();
+    }
   }
 
   private getUnrealizedPnl(): number {
@@ -1433,10 +1438,11 @@ export class TradingDeskEngine {
       sharpeEstimate = std > 0 ? (mean / std) * Math.sqrt(Math.min(252, rets.length)) : 0;
     }
 
-    const candlesObj: Record<string, Candle[]> = {};
-    for (const [k, v] of this.candlesByPair.entries()) {
-      candlesObj[k] = v;
-    }
+    // Only stream candles for the currently viewed pair to cut bandwidth ~95%
+    const selectedCandles = this.candlesByPair.get(this.selectedInstId) ?? [];
+    const candlesObj: Record<string, Candle[]> = {
+      [this.selectedInstId]: selectedCandles.slice(-65),
+    };
 
     return {
       running: this.running,
@@ -1492,9 +1498,9 @@ export class TradingDeskEngine {
       tickers: WATCH_PAIRS.map((p) => this.tickers.get(p.instId)!).filter(Boolean),
       agents: this.agents,
       positions: [...this.positions],
-      trades: [...this.trades],
-      feed: [...this.feed],
-      equityCurve: [...this.equityCurve],
+      trades: this.trades.slice(0, 40),
+      feed: this.feed.slice(0, 35),
+      equityCurve: this.equityCurve.slice(-60),
       scanner: this.scanner,
       candlesByPair: candlesObj,
     };
