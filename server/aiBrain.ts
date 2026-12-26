@@ -434,7 +434,7 @@ export function evaluateQuantDecision(params: {
         break;
       case 'okx_executor':
         score = 0;
-        note = 'OKX v5 route armed';
+        note = 'OKX SWAP 5x route armed';
         break;
     }
     const signal = toSignal(score);
@@ -544,8 +544,9 @@ export function evaluateQuantDecision(params: {
     }
   }
 
-  const stopLossPct = Number(clamp(Math.max(baseSlPct, tech.atrPct * 2.2, 1.25), 1.1, 3.5).toFixed(2));
-  const takeProfitPct = Number(clamp(Math.max(baseTpPct, stopLossPct * 1.75), 2.1, 6.5).toFixed(2));
+  // Tuned for 5x leverage: SL 0.95%–2.5% (-4.75% to -12.5% ROE), TP 1.9%–5.0% (+9.5% to +25% ROE)
+  const stopLossPct = Number(clamp(Math.max(baseSlPct, tech.atrPct * 1.8, 0.95), 0.9, 2.5).toFixed(2));
+  const takeProfitPct = Number(clamp(Math.max(baseTpPct, stopLossPct * 1.9), 1.8, 5.0).toFixed(2));
 
   return {
     action,
@@ -572,8 +573,8 @@ async function callGroqSignalAgent(prompt: string, isExitCheck = false): Promise
   if (!apiKey) throw new Error('GROQ_API_KEY is not set');
 
   const systemPrompt = isExitCheck
-    ? 'You are an institutional crypto exit manager protecting peak profits. Return ONLY valid JSON with keys: action ("BUY"|"SELL"|"SKIP"), confidence (0-100), stopLossPct (number), takeProfitPct (number), riskMultiplier (number), reason (string). If holding a profitable LONG and Taker CVD turns negative OR RSI >= 62 OR Ask Wall/BSL rejects price OR Bearish OB/Sweep appears, return SELL (confidence >= 72) to lock peak profit. If holding a profitable SHORT and Taker CVD turns positive OR RSI <= 38 OR Bid Wall/SSL bounces OR Bullish OB/Sweep appears, return BUY (confidence >= 72). If orderflow still favors the trade, return SKIP to HOLD.'
-    : 'You are an institutional Smart-Money & Orderflow crypto trader. Return ONLY valid JSON with keys: action ("BUY"|"SELL"|"SKIP"), confidence (0-100), stopLossPct (number), takeProfitPct (number), riskMultiplier (number), reason (string). STRICT RULES: (1) Never buy a Bullish Order Block or Sweep if Taker CVD is negative or bears outnumber bulls. (2) Only approve BUY/SELL (confidence >= 72) when Sweep/OB/FVG/Trend, Taker CVD, and L2 Orderbook Imbalance all confirm the same direction. (3) Keep takeProfitPct realistic for 5m swings (1.75x to 2.0x stopLossPct, typically 2.1% to 3.0%).';
+    ? 'You are an institutional crypto exit manager protecting peak profits on 5x leverage. Return ONLY valid JSON with keys: action ("BUY"|"SELL"|"SKIP"), confidence (0-100), stopLossPct (number), takeProfitPct (number), riskMultiplier (number), reason (string). If holding a profitable LONG and Taker CVD turns negative OR RSI >= 62 OR Ask Wall/BSL rejects price OR Bearish OB/Sweep appears, return SELL (confidence >= 72) to lock peak profit. If holding a profitable SHORT and Taker CVD turns positive OR RSI <= 38 OR Bid Wall/SSL bounces OR Bullish OB/Sweep appears, return BUY (confidence >= 72). If orderflow still favors the trade, return SKIP to HOLD.'
+    : 'You are an institutional Smart-Money & Orderflow crypto trader on 5x futures. Return ONLY valid JSON with keys: action ("BUY"|"SELL"|"SKIP"), confidence (0-100), stopLossPct (number), takeProfitPct (number), riskMultiplier (number), reason (string). STRICT RULES: (1) Never buy a Bullish Order Block or Sweep if Taker CVD is negative or bears outnumber bulls. (2) Only approve BUY/SELL (confidence >= 72) when Sweep/OB/FVG/Trend, Taker CVD, and L2 Orderbook Imbalance all confirm the same direction. (3) Keep stopLossPct 0.9%–2.2% and takeProfitPct 1.8%–4.2% (2:1 R:R for 5x).';
 
   const errors: string[] = [];
   for (let attempt = 0; attempt < GROQ_MODELS.length; attempt++) {
@@ -672,14 +673,14 @@ export async function evaluateWithGeminiBrain(params: {
     };
   }
 
-  const isExitCheck = params.hasOpenPosition && (params.openPositionRoePct ?? 0) >= 2.8;
+  const isExitCheck = params.hasOpenPosition && (params.openPositionRoePct ?? 0) >= 4.0;
   const { smc } = params.tech;
   const m = params.micro;
   const prompt = [
-    `Pair: ${params.instId} on OKX (5m candles) | Price: ${params.tech.price}`,
+    `Pair: ${params.instId} on OKX 5x Futures (5m candles) | Price: ${params.tech.price}`,
     `Regime: ${params.tech.regime} | Trend Bias: ${params.tech.trendBias}`,
     params.hasOpenPosition
-      ? `ACTIVE POSITION: ${params.openPositionSide ?? 'OPEN'} | Current Leveraged ROE: ${(params.openPositionRoePct ?? 0).toFixed(2)}% (Decide TAKE-PROFIT EXIT vs HOLD)`
+      ? `ACTIVE POSITION: ${params.openPositionSide ?? 'OPEN'} | Current 5x ROE: ${(params.openPositionRoePct ?? 0).toFixed(2)}% (Decide TAKE-PROFIT EXIT vs HOLD)`
       : `MODE: Entry Evaluation`,
     `--- SMART MONEY & LIQUIDITY MAP ---`,
     `Liquidity Sweep: ${smc.liquiditySweep} (Level: ${smc.sweepLevel || 'n/a'})`,
@@ -719,8 +720,8 @@ export async function evaluateWithGeminiBrain(params: {
     return {
       action: action === 'SELL' && !params.hasOpenPosition && !params.allowShorts ? 'SKIP' : action,
       confidence: Math.round(clamp(normalizedConf, 35, 97)),
-      stopLossPct: Number(clamp(Number(parsed.stopLossPct ?? quantBaseline.stopLossPct), 1.1, 4.0).toFixed(2)),
-      takeProfitPct: Number(clamp(Number(parsed.takeProfitPct ?? quantBaseline.takeProfitPct), 2.0, 8.0).toFixed(2)),
+      stopLossPct: Number(clamp(Number(parsed.stopLossPct ?? quantBaseline.stopLossPct), 0.9, 2.5).toFixed(2)),
+      takeProfitPct: Number(clamp(Number(parsed.takeProfitPct ?? quantBaseline.takeProfitPct), 1.8, 5.0).toFixed(2)),
       riskMultiplier: Number(clamp(Number(parsed.riskMultiplier ?? 1), 0.5, 1.25).toFixed(2)),
       reason: String(parsed.reason || 'Groq AI SMC decision').slice(0, 140),
       source: 'Groq AI',
