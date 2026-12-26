@@ -20,6 +20,7 @@ import {
   evaluateQuantDecision,
   evaluateWithGeminiBrain,
   hasGroqApiKey,
+  type TechnicalMetrics,
 } from './aiBrain.ts';
 import {
   WATCH_PAIRS,
@@ -44,6 +45,7 @@ const CANDLE_BAR = '5m';
 const CANDLE_MS = 300_000;
 const GROQ_DAILY_AUTO_CAP = 280;
 const GROQ_DAILY_HARD_CAP = 295;
+const MIN_ENTRY_SPACING_MS = 180_000; // Wait at least 3 min between auto-entries
 
 function uid(prefix: string): string {
   return `${prefix}_${crypto.randomBytes(4).toString('hex')}`;
@@ -80,7 +82,6 @@ interface ExitGuardConfig {
   roundTripFeeBufferPct: number;
 }
 
-// Tuned for 5x leverage: arms at +0.90% price (+4.5% ROE), locks 60% of peak
 const DEFAULT_EXIT_GUARD: ExitGuardConfig = {
   minTrailArmPct: 0.9,
   trailLockFraction: 0.6,
@@ -114,35 +115,42 @@ function computeFeeSafeTrailingStop(
   return Math.min(currentSl, locked, feeCeiling);
 }
 
-// Two-way BTC trend alignment guard + spread/RSI guard
+// Live 5m BTC Trend Lock (uses BTC's real-time 5m VWAP + EMA + Momentum, not stale 24h change)
 function shouldBlockEntry(params: {
   side: 'LONG' | 'SHORT';
   rsi: number;
   spreadBps: number;
-  btcChangePct: number;
-  btcMom5: number;
+  btcTech: TechnicalMetrics | null;
 }): { blocked: boolean; reason: string } {
   if (params.spreadBps > 10) {
     return { blocked: true, reason: `Sniper guard: spread ${params.spreadBps.toFixed(1)} bps > 10` };
   }
+
+  const btc = params.btcTech;
   if (params.side === 'LONG') {
     if (params.rsi >= 68) {
       return { blocked: true, reason: `Sniper guard: LONG RSI ${params.rsi.toFixed(1)} >= 68` };
     }
-    if (params.btcChangePct <= -0.8 || params.btcMom5 <= -0.35) {
+    if (
+      btc &&
+      (btc.trendBias === 'bearish' || btc.vwapDistPct <= -0.25 || btc.momentum5 <= -0.25)
+    ) {
       return {
         blocked: true,
-        reason: `BTC guard: BTC down (${params.btcChangePct.toFixed(1)}% / 5m ${params.btcMom5.toFixed(2)}%) - skip LONG`,
+        reason: `BTC 5m guard: BTC bearish (VWAP ${btc.vwapDistPct.toFixed(2)}% / 5m ${btc.momentum5.toFixed(2)}%) - skip LONG`,
       };
     }
   } else {
     if (params.rsi <= 28) {
       return { blocked: true, reason: `Sniper guard: SHORT RSI ${params.rsi.toFixed(1)} <= 28` };
     }
-    if (params.btcChangePct >= 0.8 || params.btcMom5 >= 0.35) {
+    if (
+      btc &&
+      (btc.trendBias === 'bullish' || btc.vwapDistPct >= 0.25 || btc.momentum5 >= 0.25)
+    ) {
       return {
         blocked: true,
-        reason: `BTC guard: BTC up (+${params.btcChangePct.toFixed(1)}% / 5m +${params.btcMom5.toFixed(2)}%) - skip SHORT`,
+        reason: `BTC 5m guard: BTC bullish (VWAP +${btc.vwapDistPct.toFixed(2)}% / 5m +${btc.momentum5.toFixed(2)}%) - skip SHORT`,
       };
     }
   }
@@ -164,6 +172,7 @@ export class TradingDeskEngine {
   private realizedPnl = 0;
   private consecutiveLosses = 0;
   private cooldownUntil = 0;
+  private lastAutoEntryAt = 0;
   private circuitBreakerActive = false;
   private tradeTimestamps: number[] = [];
   private lastGeminiCallAt = 0;
@@ -204,8 +213,8 @@ export class TradingDeskEngine {
     tradesPerMinute: 3,
     scanIntervalSec: 8,
     maxOpenPositions: 3,
-    riskPerTradePct: 1.5,
-    maxPositionPct: 30,
+    riskPerTradePct: 1.25,
+    maxPositionPct: 24,
     leverage: 5,
     stopLossPct: 1.0,
     takeProfitPct: 2.0,
@@ -311,7 +320,7 @@ export class TradingDeskEngine {
     this.pushFeed({
       type: 'SYSTEM',
       title: 'Trading Desk Initialized',
-      detail: `${WATCH_PAIRS.length} BTC-linked pairs · VWAP+SMC · 5x Futures ready · SL ${this.risk.stopLossPct}% / TP ${this.risk.takeProfitPct}%`,
+      detail: `${WATCH_PAIRS.length} pairs · Live 5m BTC Trend Lock · VWAP+SMC · 5x Futures ready`,
       source: 'Risk Guard',
     });
 
@@ -435,7 +444,16 @@ export class TradingDeskEngine {
         });
       }
 
-      if (includeCandles) {
+      // Always keep BTC 5m candles fresh for live BTC trend guard
+      if (includeCandles || Date.now() - (this.lastCandleFetchByPair.get('BTC-USDT') ?? 0) >= 60_000) {
+        const btcRes = await fetchOkxCandles('BTC-USDT', CANDLE_BAR, 60);
+        if (btcRes.ok && btcRes.candles.length >= 20) {
+          this.candlesByPair.set('BTC-USDT', btcRes.candles);
+          this.lastCandleFetchByPair.set('BTC-USDT', Date.now());
+        }
+      }
+
+      if (includeCandles && this.selectedInstId !== 'BTC-USDT') {
         const candleRes = await fetchOkxCandles(this.selectedInstId, CANDLE_BAR, 60);
         if (candleRes.ok && candleRes.candles.length >= 20) {
           this.candlesByPair.set(this.selectedInstId, candleRes.candles);
@@ -715,6 +733,9 @@ export class TradingDeskEngine {
       if (!ticker || !candles || candles.length < 15) return;
 
       const tech = computeTechnicals(candles);
+      const btcCandles = this.candlesByPair.get('BTC-USDT');
+      const btcTech = btcCandles && btcCandles.length >= 15 ? computeTechnicals(btcCandles) : null;
+
       const openPos = this.positions.find((p) => p.instId === instId);
       const dd = this.getCurrentDrawdownPct();
       const equity = this.getTotalEquity();
@@ -735,7 +756,18 @@ export class TradingDeskEngine {
       });
 
       const isManualScan = Boolean(forcedInstId);
-      const hasCandidate = !openPos && (quantDecision.action === 'BUY' || quantDecision.action === 'SELL');
+      const candidateSide: PositionSide | null =
+        quantDecision.action === 'BUY' ? 'LONG' : quantDecision.action === 'SELL' ? 'SHORT' : null;
+      const candidateAllowedByBtc =
+        candidateSide !== null &&
+        !shouldBlockEntry({
+          side: candidateSide,
+          rsi: tech.rsi14,
+          spreadBps: ticker.spreadBps,
+          btcTech,
+        }).blocked;
+
+      const hasCandidate = !openPos && candidateAllowedByBtc;
 
       const openNeedsPeakExitCheck = Boolean(
         openPos &&
@@ -887,19 +919,16 @@ export class TradingDeskEngine {
         const side: PositionSide = decision.action === 'BUY' ? 'LONG' : 'SHORT';
         if (side === 'SHORT' && !this.risk.allowShorts) return;
         if (Date.now() < this.cooldownUntil) return;
+        if (Date.now() - this.lastAutoEntryAt < MIN_ENTRY_SPACING_MS) return;
         if (this.positions.length >= this.risk.maxOpenPositions) return;
         if (this.getTradesInLastMinute() >= this.risk.tradesPerMinute) return;
         if (decision.confidence < this.risk.minConfidence) return;
 
-        const btcTicker = this.tickers.get('BTC-USDT');
-        const btcChangePct = btcTicker?.changePct24h ?? 0;
-        const btcMom5 = btcTicker?.momentumScore ?? 0;
         const guard = shouldBlockEntry({
           side,
           rsi: tech.rsi14,
           spreadBps: ticker.spreadBps,
-          btcChangePct,
-          btcMom5,
+          btcTech,
         });
         if (guard.blocked) {
           this.pushFeed({
@@ -913,7 +942,7 @@ export class TradingDeskEngine {
           return;
         }
 
-        await this.openPosition({
+        const opened = await this.openPosition({
           instId,
           side,
           stopLossPct: decision.stopLossPct,
@@ -923,6 +952,9 @@ export class TradingDeskEngine {
           reason: decision.reason,
           source: decision.source,
         });
+        if (opened.ok) {
+          this.lastAutoEntryAt = Date.now();
+        }
       }
     } finally {
       this.isScanning = false;
@@ -1323,6 +1355,7 @@ export class TradingDeskEngine {
     this.trades = [];
     this.tradeTimestamps = [];
     this.lastOpenCheckByPair.clear();
+    this.lastAutoEntryAt = 0;
     this.consecutiveLosses = 0;
     this.cooldownUntil = 0;
     this.circuitBreakerActive = false;
