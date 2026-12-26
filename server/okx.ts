@@ -19,55 +19,63 @@ export interface WatchPairDef {
 
 export interface OkxMicrostructure {
   instId: string;
-  orderbookImbalancePct: number; // -100 (ask heavy) to +100 (bid heavy)
+  orderbookImbalancePct: number;
   bidDepthUsd: number;
   askDepthUsd: number;
   nearestBidWallPx: number;
   nearestBidWallUsd: number;
   nearestAskWallPx: number;
   nearestAskWallUsd: number;
-  takerDeltaPct: number; // -100 (sell aggressive) to +100 (buy aggressive)
+  takerDeltaPct: number;
   takerBuyUsd: number;
   takerSellUsd: number;
-  fundingRatePct: number | null; // e.g. 0.01 = 0.01% per 8h
+  fundingRatePct: number | null;
   openInterestUsd: number | null;
   fetchedAt: number;
 }
 
+export interface SwapInstrumentInfo {
+  instId: string;
+  ctVal: number;
+  lotSz: string;
+  minSz: string;
+  tickSz: string;
+  fetchedAt: number;
+}
+
+// Clean 12 high-liquidity OKX Perpetual Swap pairs
 export const WATCH_PAIRS: WatchPairDef[] = [
-  { instId: 'BTC-USDT', symbol: 'BTC', color: '#F59E0B', basePrice: 94250, volScale: 0.02 },
-  { instId: 'ETH-USDT', symbol: 'ETH', color: '#6366F1', basePrice: 3285, volScale: 0.025 },
-  { instId: 'SOL-USDT', symbol: 'SOL', color: '#0EA5E9', basePrice: 214, volScale: 0.035 },
-  { instId: 'SUI-USDT', symbol: 'SUI', color: '#38BDF8', basePrice: 4.12, volScale: 0.04 },
-  { instId: 'AVAX-USDT', symbol: 'AVAX', color: '#E11D48', basePrice: 42, volScale: 0.035 },
-  { instId: 'ADA-USDT', symbol: 'ADA', color: '#0033AD', basePrice: 0.95, volScale: 0.03 },
-  { instId: 'ALGO-USDT', symbol: 'ALGO', color: '#0EA5A4', basePrice: 0.42, volScale: 0.035 },
-  { instId: 'ARB-USDT', symbol: 'ARB', color: '#7C3AED', basePrice: 0.94, volScale: 0.04 },
-  { instId: 'APT-USDT', symbol: 'APT', color: '#14B8A6', basePrice: 10.5, volScale: 0.04 },
-  { instId: 'FIL-USDT', symbol: 'FIL', color: '#0090FF', basePrice: 5.8, volScale: 0.038 },
-  { instId: 'AI-USDT', symbol: 'AI', color: '#8B5CF6', basePrice: 0.65, volScale: 0.045 },
-  { instId: 'AIXBT-USDT', symbol: 'AIXBT', color: '#06B6D4', basePrice: 0.48, volScale: 0.05 },
-  { instId: 'ACT-USDT', symbol: 'ACT', color: '#F97316', basePrice: 0.35, volScale: 0.05 },
-  { instId: 'AAVE-USDT', symbol: 'AAVE', color: '#B6509E', basePrice: 280, volScale: 0.03 },
-  { instId: 'ENA-USDT', symbol: 'ENA', color: '#111827', basePrice: 0.85, volScale: 0.045 },
-  { instId: '1INCH-USDT', symbol: '1INCH', color: '#1B314F', basePrice: 0.38, volScale: 0.035 },
-  { instId: 'CFG-USDT', symbol: 'CFG', color: '#4F46E5', basePrice: 0.45, volScale: 0.04 },
-  { instId: 'CFX-USDT', symbol: 'CFX', color: '#0F766E', basePrice: 0.18, volScale: 0.04 },
-  { instId: 'XRP-USDT', symbol: 'XRP', color: '#0099F7', basePrice: 2.38, volScale: 0.03 },
-  { instId: 'BCH-USDT', symbol: 'BCH', color: '#8DC351', basePrice: 460, volScale: 0.025 },
-  { instId: 'ETC-USDT', symbol: 'ETC', color: '#328332', basePrice: 28, volScale: 0.028 },
-  { instId: 'AR-USDT', symbol: 'AR', color: '#222222', basePrice: 22, volScale: 0.04 },
-  { instId: 'APE-USDT', symbol: 'APE', color: '#0054F9', basePrice: 1.25, volScale: 0.045 },
-  { instId: 'AXS-USDT', symbol: 'AXS', color: '#0055D5', basePrice: 7.4, volScale: 0.04 },
-  { instId: 'DOGE-USDT', symbol: 'DOGE', color: '#D97706', basePrice: 0.38, volScale: 0.04 },
-  { instId: 'BONK-USDT', symbol: 'BONK', color: '#F59E0B', basePrice: 0.000035, volScale: 0.05 },
-  { instId: 'BOME-USDT', symbol: 'BOME', color: '#EAB308', basePrice: 0.0075, volScale: 0.05 },
-  { instId: 'XAUT-USDT', symbol: 'XAUT', color: '#CA8A04', basePrice: 2650, volScale: 0.012 },
-  { instId: 'PAXG-USDT', symbol: 'PAXG', color: '#D4AF37', basePrice: 2650, volScale: 0.012 },
-  { instId: 'AEVO-USDT', symbol: 'AEVO', color: '#64748B', basePrice: 0.42, volScale: 0.045 },
+  { instId: 'BTC-USDT', symbol: 'BTC', color: '#F59E0B', basePrice: 50000, volScale: 0.015 },
+  { instId: 'ETH-USDT', symbol: 'ETH', color: '#6366F1', basePrice: 1600, volScale: 0.018 },
+  { instId: 'SOL-USDT', symbol: 'SOL', color: '#0EA5E9', basePrice: 62, volScale: 0.025 },
+  { instId: 'SUI-USDT', symbol: 'SUI', color: '#38BDF8', basePrice: 0.6, volScale: 0.03 },
+  { instId: 'AVAX-USDT', symbol: 'AVAX', color: '#E11D48', basePrice: 6, volScale: 0.025 },
+  { instId: 'ADA-USDT', symbol: 'ADA', color: '#0033AD', basePrice: 0.13, volScale: 0.025 },
+  { instId: 'ARB-USDT', symbol: 'ARB', color: '#7C3AED', basePrice: 0.11, volScale: 0.028 },
+  { instId: 'APT-USDT', symbol: 'APT', color: '#14B8A6', basePrice: 0.35, volScale: 0.03 },
+  { instId: 'AAVE-USDT', symbol: 'AAVE', color: '#B6509E', basePrice: 92, volScale: 0.025 },
+  { instId: 'ENA-USDT', symbol: 'ENA', color: '#22D3EE', basePrice: 0.13, volScale: 0.032 },
+  { instId: 'XRP-USDT', symbol: 'XRP', color: '#0099F7', basePrice: 0.81, volScale: 0.022 },
+  { instId: 'DOGE-USDT', symbol: 'DOGE', color: '#D97706', basePrice: 0.05, volScale: 0.028 },
 ];
 
 const OKX_BASE_URL = 'https://www.okx.com';
+
+const swapInstCache = new Map<string, SwapInstrumentInfo>();
+let cachedPosMode: { mode: 'net_mode' | 'long_short_mode'; key: string; fetchedAt: number } | null = null;
+
+function stepDecimals(stepStr: string): number {
+  const dot = stepStr.indexOf('.');
+  return dot === -1 ? 0 : stepStr.length - dot - 1;
+}
+
+function quantizeStep(val: number, stepStr: string, mode: 'floor' | 'round' = 'floor'): string {
+  const step = Number(stepStr);
+  if (!Number.isFinite(step) || step <= 0) return String(val);
+  const decimals = stepDecimals(stepStr);
+  const steps = mode === 'floor' ? Math.floor(val / step + 1e-9) : Math.round(val / step);
+  return (Math.max(1, steps) * step).toFixed(decimals);
+}
 
 function buildOkxHeaders(
   creds: OkxCredentials,
@@ -334,6 +342,101 @@ export async function fetchOkxMicrostructure(instId: string): Promise<OkxMicrost
   };
 }
 
+export async function fetchOkxSwapInstrument(spotInstId: string): Promise<SwapInstrumentInfo | null> {
+  const swapId = spotInstId.endsWith('-SWAP') ? spotInstId : `${spotInstId}-SWAP`;
+  const cached = swapInstCache.get(swapId);
+  if (cached && Date.now() - cached.fetchedAt < 1_800_000) {
+    return cached;
+  }
+
+  const json = await fetchOkxJson<{
+    code?: string;
+    data?: Array<{ instId?: string; ctVal?: string; lotSz?: string; minSz?: string; tickSz?: string }>;
+  }>(`/api/v5/public/instruments?instType=SWAP&instId=${encodeURIComponent(swapId)}`);
+
+  const row = json?.code === '0' ? json.data?.[0] : undefined;
+  if (!row) return null;
+  const ctVal = Number(row.ctVal);
+  if (!Number.isFinite(ctVal) || ctVal <= 0) return null;
+
+  const info: SwapInstrumentInfo = {
+    instId: swapId,
+    ctVal,
+    lotSz: row.lotSz || '1',
+    minSz: row.minSz || '1',
+    tickSz: row.tickSz || '0.01',
+    fetchedAt: Date.now(),
+  };
+  swapInstCache.set(swapId, info);
+  return info;
+}
+
+export async function fetchOkxAccountPosMode(
+  creds: OkxCredentials
+): Promise<'net_mode' | 'long_short_mode'> {
+  if (cachedPosMode && cachedPosMode.key === creds.apiKey && Date.now() - cachedPosMode.fetchedAt < 300_000) {
+    return cachedPosMode.mode;
+  }
+  const requestPath = '/api/v5/account/config';
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    const res = await fetch(`${OKX_BASE_URL}${requestPath}`, {
+      method: 'GET',
+      headers: buildOkxHeaders(creds, 'GET', requestPath),
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+    const json = (await res.json().catch(() => ({}))) as {
+      code?: string;
+      data?: Array<{ posMode?: string }>;
+    };
+    const mode = json.data?.[0]?.posMode === 'long_short_mode' ? 'long_short_mode' : 'net_mode';
+    cachedPosMode = { mode, key: creds.apiKey, fetchedAt: Date.now() };
+    return mode;
+  } catch {
+    return 'net_mode';
+  }
+}
+
+export async function setOkxSwapLeverage(params: {
+  creds: OkxCredentials;
+  swapInstId: string;
+  leverage: number;
+  posMode: 'net_mode' | 'long_short_mode';
+  side: 'LONG' | 'SHORT';
+}): Promise<{ ok: boolean; message: string }> {
+  const requestPath = '/api/v5/account/set-leverage';
+  const bodyObj: Record<string, string> = {
+    instId: params.swapInstId,
+    lever: String(params.leverage),
+    mgnMode: 'isolated',
+  };
+  if (params.posMode === 'long_short_mode') {
+    bodyObj.posSide = params.side === 'LONG' ? 'long' : 'short';
+  }
+  const bodyString = JSON.stringify(bodyObj);
+
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 6000);
+    const res = await fetch(`${OKX_BASE_URL}${requestPath}`, {
+      method: 'POST',
+      headers: buildOkxHeaders(params.creds, 'POST', requestPath, bodyString),
+      body: bodyString,
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+    const json = (await res.json().catch(() => ({}))) as { code?: string; msg?: string };
+    if (!res.ok || json.code !== '0') {
+      return { ok: false, message: json.msg || `Set leverage failed (${res.status})` };
+    }
+    return { ok: true, message: `Leverage set to ${params.leverage}x` };
+  } catch (err) {
+    return { ok: false, message: err instanceof Error ? err.message : 'Failed setting leverage' };
+  }
+}
+
 export async function testOkxConnection(creds: OkxCredentials): Promise<{
   ok: boolean;
   message: string;
@@ -371,8 +474,8 @@ export async function testOkxConnection(creds: OkxCredentials): Promise<{
     return {
       ok: true,
       message: creds.simulated
-        ? 'Connected to OKX Demo Trading API v5.'
-        : 'Connected to OKX Live Trading API v5.',
+        ? 'Connected to OKX Demo Futures & Spot API v5.'
+        : 'Connected to OKX Live Futures & Spot API v5.',
       balanceUsd: Number.isFinite(totalEq) ? totalEq : 0,
     };
   } catch (err) {
@@ -383,22 +486,70 @@ export async function testOkxConnection(creds: OkxCredentials): Promise<{
   }
 }
 
-export async function placeOkxSpotMarketOrder(params: {
+export async function placeOkxSwapMarketOrder(params: {
   creds: OkxCredentials;
   instId: string;
-  side: 'buy' | 'sell';
-  size: string;
-  tgtCcy?: 'quote_ccy' | 'base_ccy';
-}): Promise<{ ok: boolean; orderId?: string; message: string }> {
-  const requestPath = '/api/v5/trade/order';
-  const bodyObj = {
-    instId: params.instId,
-    tdMode: 'cash',
+  side: 'LONG' | 'SHORT';
+  sizeUsd: number;
+  markPrice: number;
+  leverage: number;
+  stopLossPrice: number;
+  takeProfitPrice: number;
+}): Promise<{ ok: boolean; orderId?: string; swapInstId?: string; contracts?: string; message: string }> {
+  const inst = await fetchOkxSwapInstrument(params.instId);
+  if (!inst) {
+    return { ok: false, message: `No OKX SWAP contract found for ${params.instId}` };
+  }
+
+  const posMode = await fetchOkxAccountPosMode(params.creds);
+  const levRes = await setOkxSwapLeverage({
+    creds: params.creds,
+    swapInstId: inst.instId,
+    leverage: params.leverage,
+    posMode,
     side: params.side,
+  });
+  if (!levRes.ok) {
+    return { ok: false, message: `OKX ${params.leverage}x leverage rejected: ${levRes.message}` };
+  }
+
+  const rawContracts = params.sizeUsd / (params.markPrice * inst.ctVal);
+  const minContracts = Number(inst.minSz);
+  const minUsd = minContracts * inst.ctVal * params.markPrice;
+  if (rawContracts < minContracts && minUsd > params.sizeUsd * 1.4) {
+    return {
+      ok: false,
+      message: `Order $${params.sizeUsd.toFixed(0)} below OKX min contract ($${minUsd.toFixed(0)}) for ${inst.instId}`,
+    };
+  }
+
+  const sz = quantizeStep(Math.max(rawContracts, minContracts), inst.lotSz, 'floor');
+  const tpTriggerPx = quantizeStep(params.takeProfitPrice, inst.tickSz, 'round');
+  const slTriggerPx = quantizeStep(params.stopLossPrice, inst.tickSz, 'round');
+
+  const requestPath = '/api/v5/trade/order';
+  const bodyObj: Record<string, unknown> = {
+    instId: inst.instId,
+    tdMode: 'isolated',
+    side: params.side === 'LONG' ? 'buy' : 'sell',
     ordType: 'market',
-    sz: params.size,
-    tgtCcy: params.tgtCcy ?? (params.side === 'buy' ? 'quote_ccy' : 'base_ccy'),
+    sz,
+    attachAlgoOrds: [
+      {
+        tpTriggerPx,
+        tpOrdPx: '-1',
+        tpTriggerPxType: 'last',
+        slTriggerPx,
+        slOrdPx: '-1',
+        slTriggerPxType: 'last',
+      },
+    ],
   };
+
+  if (posMode === 'long_short_mode') {
+    bodyObj.posSide = params.side === 'LONG' ? 'long' : 'short';
+  }
+
   const bodyString = JSON.stringify(bodyObj);
 
   try {
@@ -422,19 +573,78 @@ export async function placeOkxSpotMarketOrder(params: {
     if (!res.ok || json.code !== '0' || (first && first.sCode && first.sCode !== '0')) {
       return {
         ok: false,
-        message: first?.sMsg || json.msg || `OKX order rejected (HTTP ${res.status})`,
+        message: first?.sMsg || json.msg || `OKX SWAP order rejected (HTTP ${res.status})`,
       };
     }
 
     return {
       ok: true,
       orderId: first?.ordId,
-      message: `OKX ${params.side.toUpperCase()} order filled (${first?.ordId ?? 'ok'}).`,
+      swapInstId: inst.instId,
+      contracts: sz,
+      message: `OKX ${params.leverage}x ${params.side} ${inst.instId} (${sz} cts) filled`,
     };
   } catch (err) {
     return {
       ok: false,
-      message: err instanceof Error ? err.message : 'Network error submitting OKX order',
+      message: err instanceof Error ? err.message : 'Network error submitting OKX SWAP order',
+    };
+  }
+}
+
+export async function closeOkxSwapPosition(params: {
+  creds: OkxCredentials;
+  instId: string;
+  side: 'LONG' | 'SHORT';
+}): Promise<{ ok: boolean; message: string }> {
+  const swapId = params.instId.endsWith('-SWAP') ? params.instId : `${params.instId}-SWAP`;
+  const posMode = await fetchOkxAccountPosMode(params.creds);
+  const requestPath = '/api/v5/trade/close-position';
+  const bodyObj: Record<string, string> = {
+    instId: swapId,
+    mgnMode: 'isolated',
+  };
+  if (posMode === 'long_short_mode') {
+    bodyObj.posSide = params.side === 'LONG' ? 'long' : 'short';
+  }
+  const bodyString = JSON.stringify(bodyObj);
+
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    const res = await fetch(`${OKX_BASE_URL}${requestPath}`, {
+      method: 'POST',
+      headers: buildOkxHeaders(params.creds, 'POST', requestPath, bodyString),
+      body: bodyString,
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+
+    const json = (await res.json().catch(() => ({}))) as {
+      code?: string;
+      msg?: string;
+      data?: Array<{ instId?: string }>;
+    };
+
+    // 51023 = position doesn't exist (already closed by OKX exchange TP/SL)
+    if (!res.ok || (json.code !== '0' && json.code !== '51023')) {
+      return {
+        ok: false,
+        message: json.msg || `OKX close-position failed (HTTP ${res.status}, code ${json.code ?? 'n/a'})`,
+      };
+    }
+
+    return {
+      ok: true,
+      message:
+        json.code === '51023'
+          ? `Position already closed on OKX (${swapId}).`
+          : `Closed ${swapId} on OKX.`,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      message: err instanceof Error ? err.message : 'Network error closing OKX position',
     };
   }
 }
