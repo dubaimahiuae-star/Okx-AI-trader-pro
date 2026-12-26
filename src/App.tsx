@@ -17,6 +17,15 @@ import { SettingsDrawer } from './components/SettingsDrawer';
 import type { DeskState, RiskConfig } from './types';
 import { formatClock, formatDuration, formatPrice, formatUsd } from './utils/format';
 
+const DEFAULT_SERVER_URL = 'https://okx-ai-trader-pro-production.up.railway.app';
+const API_BASE =
+  typeof window !== 'undefined' &&
+  window.location.protocol.startsWith('http') &&
+  !window.location.hostname.includes('localhost') &&
+  window.location.hostname !== '127.0.0.1'
+    ? window.location.origin
+    : DEFAULT_SERVER_URL;
+
 type LowerTab = 'candles' | 'equity' | 'positions' | 'history';
 type FeedFilter = 'ALL' | 'TRADES' | 'AI' | 'TG';
 
@@ -47,7 +56,7 @@ export default function App() {
 
   useEffect(() => {
     let active = true;
-    fetch('https://okx-ai-trader-pro.onrender.com/api/state')
+    fetch(`${API_BASE}/api/state`)
       .then((r) => r.json())
       .then((data: DeskState) => {
         if (active) {
@@ -59,7 +68,7 @@ export default function App() {
         if (active) setConnError('Unable to reach trading desk server.');
       });
 
-    const source = new EventSource('https://okx-ai-trader-pro.onrender.com/api/stream');
+    const source = new EventSource(`${API_BASE}/api/stream`);
     source.onmessage = (event) => {
       try {
         const next = JSON.parse(event.data) as DeskState;
@@ -81,7 +90,7 @@ export default function App() {
 
   const handleToggleRunning = async () => {
     if (!state) return;
-    const res = await fetch('https://okx-ai-trader-pro.onrender.com/api/bot/toggle', {
+    const res = await fetch(`${API_BASE}/api/bot/toggle`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ running: !state.running }),
@@ -99,7 +108,7 @@ export default function App() {
     w.__lastScanAt = now;
     setScanning(true);
     try {
-      const res = await fetch('https://okx-ai-trader-pro.onrender.com/api/bot/scan', {
+      const res = await fetch(`${API_BASE}/api/bot/scan`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(instId ? { instId } : {}),
@@ -123,9 +132,8 @@ export default function App() {
   };
 
   const handleSelectPair = async (instId: string) => {
-    // Optimistically update local selected pair immediately so UI feels instant
     setState((prev) => (prev ? { ...prev, selectedInstId: instId } : prev));
-    await fetch('https://okx-ai-trader-pro.onrender.com/api/pair/select', {
+    await fetch(`${API_BASE}/api/pair/select`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ instId }),
@@ -134,7 +142,7 @@ export default function App() {
 
   const handleManualTrade = async (side: 'LONG' | 'SHORT') => {
     if (!state) return;
-    const res = await fetch('https://okx-ai-trader-pro.onrender.com/api/trade/manual', {
+    const res = await fetch(`${API_BASE}/api/trade/manual`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ instId: state.selectedInstId, side }),
@@ -144,7 +152,7 @@ export default function App() {
   };
 
   const handleClosePosition = async (positionId: string) => {
-    const res = await fetch('https://okx-ai-trader-pro.onrender.com/api/position/close', {
+    const res = await fetch(`${API_BASE}/api/position/close`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ positionId }),
@@ -154,7 +162,7 @@ export default function App() {
   };
 
   const handleSaveRisk = async (patch: Partial<RiskConfig>) => {
-    const res = await fetch('https://okx-ai-trader-pro.onrender.com/api/config/risk', {
+    const res = await fetch(`${API_BASE}/api/config/risk`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(patch),
@@ -163,7 +171,7 @@ export default function App() {
   };
 
   const handleResetAccount = async (capital: number) => {
-    await fetch('https://okx-ai-trader-pro.onrender.com/api/bot/reset', {
+    await fetch(`${API_BASE}/api/bot/reset`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ startingCapital: capital }),
@@ -176,7 +184,7 @@ export default function App() {
     passphrase: string;
     simulated: boolean;
   }) => {
-    const res = await fetch('https://okx-ai-trader-pro.onrender.com/api/config/okx', {
+    const res = await fetch(`${API_BASE}/api/config/okx`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -185,16 +193,16 @@ export default function App() {
   };
 
   const handleClearOkx = async () => {
-    await fetch('https://okx-ai-trader-pro.onrender.com/api/config/okx', { method: 'DELETE' });
+    await fetch(`${API_BASE}/api/config/okx`, { method: 'DELETE' });
   };
 
   const handleTestOkx = async () => {
-    const res = await fetch('https://okx-ai-trader-pro.onrender.com/api/config/okx/test', { method: 'POST' });
+    const res = await fetch(`${API_BASE}/api/config/okx/test`, { method: 'POST' });
     return (await res.json()) as { ok: boolean; message: string; balanceUsd?: number };
   };
 
   const handleSaveTelegram = async (payload: { botToken: string; chatId: string }) => {
-    const res = await fetch('https://okx-ai-trader-pro.onrender.com/api/config/telegram', {
+    const res = await fetch(`${API_BASE}/api/config/telegram`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -203,11 +211,11 @@ export default function App() {
   };
 
   const handleClearTelegram = async () => {
-    await fetch('https://okx-ai-trader-pro.onrender.com/api/config/telegram', { method: 'DELETE' });
+    await fetch(`${API_BASE}/api/config/telegram`, { method: 'DELETE' });
   };
 
   const handleTestTelegram = async () => {
-    const res = await fetch('https://okx-ai-trader-pro.onrender.com/api/config/telegram/test', { method: 'POST' });
+    const res = await fetch(`${API_BASE}/api/config/telegram/test`, { method: 'POST' });
     return (await res.json()) as { ok: boolean; message: string };
   };
 
