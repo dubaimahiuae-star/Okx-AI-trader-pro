@@ -44,7 +44,8 @@ const CANDLE_BAR = '5m';
 const CANDLE_MS = 300_000;
 const GROQ_DAILY_AUTO_CAP = 280;
 const GROQ_DAILY_HARD_CAP = 295;
-const MIN_ENTRY_SPACING_MS = 30_000; // 30s spacing between auto-entries
+const MIN_ENTRY_SPACING_MS = 30_000;
+const ZOMBIE_TRADE_MAX_MS = 90 * 60_000; // Clean stagnant trades after 90 min
 
 function uid(prefix: string): string {
   return `${prefix}_${crypto.randomBytes(4).toString('hex')}`;
@@ -75,53 +76,47 @@ function generateInitialCandles(basePrice: number, volScale: number, count = 60)
   return candles;
 }
 
-interface ExitGuardConfig {
-  minTrailArmPct: number;
-  trailLockFraction: number;
-  roundTripFeeBufferPct: number;
-}
-
-const DEFAULT_EXIT_GUARD: ExitGuardConfig = {
-  minTrailArmPct: 0.9,
-  trailLockFraction: 0.6,
-  roundTripFeeBufferPct: 0.14,
-};
-
-function computeFeeSafeTrailingStop(
+// Staged 5x Exit Guard:
+// 1. At +0.90% price (+4.5% ROE): lock Breakeven + Fees (+0.20% price = +1.0% ROE)
+// 2. At +1.30%+ price (+6.5%+ ROE): trail 55% of peak move
+function computeStagedExitStop(
   side: 'LONG' | 'SHORT',
   entryPrice: number,
   peakOrTroughPrice: number,
-  currentSl: number,
-  minTrailArmPct = DEFAULT_EXIT_GUARD.minTrailArmPct,
-  cfg: ExitGuardConfig = DEFAULT_EXIT_GUARD
+  currentSl: number
 ): number {
   const moveRatio =
     side === 'LONG'
       ? (peakOrTroughPrice - entryPrice) / entryPrice
       : (entryPrice - peakOrTroughPrice) / entryPrice;
-  const minArmRatio = Math.max(minTrailArmPct / 100, (cfg.roundTripFeeBufferPct * 2.5) / 100);
-  if (moveRatio < minArmRatio) {
+
+  if (moveRatio < 0.009) {
     return currentSl;
   }
-  const feeRatio = cfg.roundTripFeeBufferPct / 100;
-  if (side === 'LONG') {
-    const locked = entryPrice + (peakOrTroughPrice - entryPrice) * cfg.trailLockFraction;
-    const feeFloor = entryPrice * (1 + feeRatio);
-    return Math.max(currentSl, locked, feeFloor);
+
+  const breakevenBuffer = 0.002; // +0.20% covers round-trip fees + small profit
+  if (moveRatio < 0.013) {
+    if (side === 'LONG') {
+      return Math.max(currentSl, entryPrice * (1 + breakevenBuffer));
+    }
+    return Math.min(currentSl, entryPrice * (1 - breakevenBuffer));
   }
-  const locked = entryPrice - (entryPrice - peakOrTroughPrice) * cfg.trailLockFraction;
-  const feeCeiling = entryPrice * (1 - feeRatio);
-  return Math.min(currentSl, locked, feeCeiling);
+
+  if (side === 'LONG') {
+    const locked = entryPrice + (peakOrTroughPrice - entryPrice) * 0.55;
+    return Math.max(currentSl, locked, entryPrice * (1 + breakevenBuffer));
+  }
+  const locked = entryPrice - (entryPrice - peakOrTroughPrice) * 0.55;
+  return Math.min(currentSl, locked, entryPrice * (1 - breakevenBuffer));
 }
 
-// Pure per-coin Sniper guard (no BTC directional lock)
 function shouldBlockEntry(params: {
   side: 'LONG' | 'SHORT';
   rsi: number;
   spreadBps: number;
 }): { blocked: boolean; reason: string } {
-  if (params.spreadBps > 10) {
-    return { blocked: true, reason: `Sniper guard: spread ${params.spreadBps.toFixed(1)} bps > 10` };
+  if (params.spreadBps > 8) {
+    return { blocked: true, reason: `Sniper guard: spread ${params.spreadBps.toFixed(1)} bps > 8` };
   }
   if (params.side === 'LONG' && params.rsi >= 68) {
     return { blocked: true, reason: `Sniper guard: LONG RSI ${params.rsi.toFixed(1)} >= 68` };
@@ -196,7 +191,7 @@ export class TradingDeskEngine {
     trailingStopEnabled: true,
     trailingStopPct: 0.55,
     maxDailyDrawdownPct: 6.5,
-    minConfidence: 70,
+    minConfidence: 72,
     cooldownLosses: 2,
     cooldownSec: 120,
     engineMode: 'hybrid-ai',
@@ -227,7 +222,7 @@ export class TradingDeskEngine {
   private scanner: ScannerSnapshot = {
     instId: 'BTC-USDT',
     symbol: 'BTC',
-    regime: 'Consolidating',
+    regime: 'Chop / Range',
     score: 52,
     rsi14: 51,
     emaFast: 50000,
@@ -238,7 +233,7 @@ export class TradingDeskEngine {
     spreadBps: 1.2,
     recommendation: 'SKIP',
     confidence: 60,
-    rationale: 'Scanning 30 OKX pairs (Sniper Orderflow, VWAP, L2 Walls, Sweeps, OBs).',
+    rationale: 'Scanning 30 OKX pairs (15m HTF + ER + VWAP + CVD + L2 Walls).',
     source: 'Quant Engine',
     evaluatedAt: Date.now(),
   };
@@ -294,8 +289,8 @@ export class TradingDeskEngine {
 
     this.pushFeed({
       type: 'SYSTEM',
-      title: 'Trading Desk Initialized',
-      detail: `${WATCH_PAIRS.length} pairs · Independent Sniper Orderflow + VWAP · 5x Futures ready`,
+      title: 'Institutional Engine Armed',
+      detail: `${WATCH_PAIRS.length} pairs · 15m HTF + ER + VWAP + CVD · 5x Futures + Breakeven Shield`,
       source: 'Risk Guard',
     });
 
@@ -570,6 +565,7 @@ export class TradingDeskEngine {
       return;
     }
 
+    const now = Date.now();
     const exits: Array<{ id: string; reason: TradeRecord['exitReason'] }> = [];
     for (const pos of this.positions) {
       const ticker = this.tickers.get(pos.instId);
@@ -584,18 +580,15 @@ export class TradingDeskEngine {
       pos.unrealizedPnl = rawRet * pos.sizeUsd;
       pos.unrealizedPnlPct = rawRet * 100 * pos.leverage;
 
-      const minArmPct = Math.max(DEFAULT_EXIT_GUARD.minTrailArmPct, pos.trailingStopPct * 1.6);
-
       if (pos.side === 'LONG') {
         if (pos.markPrice > pos.highestPrice) {
           pos.highestPrice = pos.markPrice;
           if (this.risk.trailingStopEnabled) {
-            pos.stopLossPrice = computeFeeSafeTrailingStop(
+            pos.stopLossPrice = computeStagedExitStop(
               'LONG',
               pos.entryPrice,
               pos.highestPrice,
-              pos.stopLossPrice,
-              minArmPct
+              pos.stopLossPrice
             );
           }
         }
@@ -606,17 +599,18 @@ export class TradingDeskEngine {
             id: pos.id,
             reason: pos.stopLossPrice > pos.entryPrice ? 'TRAILING_STOP' : 'STOP_LOSS',
           });
+        } else if (now - pos.openedAt >= ZOMBIE_TRADE_MAX_MS && pos.unrealizedPnlPct < 2.0) {
+          exits.push({ id: pos.id, reason: 'AI_EXIT' });
         }
       } else {
         if (pos.markPrice < pos.lowestPrice) {
           pos.lowestPrice = pos.markPrice;
           if (this.risk.trailingStopEnabled) {
-            pos.stopLossPrice = computeFeeSafeTrailingStop(
+            pos.stopLossPrice = computeStagedExitStop(
               'SHORT',
               pos.entryPrice,
               pos.lowestPrice,
-              pos.stopLossPrice,
-              minArmPct
+              pos.stopLossPrice
             );
           }
         }
@@ -627,6 +621,8 @@ export class TradingDeskEngine {
             id: pos.id,
             reason: pos.stopLossPrice < pos.entryPrice ? 'TRAILING_STOP' : 'STOP_LOSS',
           });
+        } else if (now - pos.openedAt >= ZOMBIE_TRADE_MAX_MS && pos.unrealizedPnlPct < 2.0) {
+          exits.push({ id: pos.id, reason: 'AI_EXIT' });
         }
       }
     }
@@ -645,7 +641,7 @@ export class TradingDeskEngine {
   private findProfitableOpenPositionToCheck(): string | undefined {
     const now = Date.now();
     for (const pos of this.positions) {
-      if (pos.unrealizedPnlPct < 4.0) continue;
+      if (pos.unrealizedPnlPct < 6.0) continue;
       const lastCheck = this.lastOpenCheckByPair.get(pos.instId) ?? 0;
       if (now - lastCheck >= 32_000) {
         return pos.instId;
@@ -723,19 +719,19 @@ export class TradingDeskEngine {
 
       const openNeedsPeakExitCheck = Boolean(
         openPos &&
-          openPos.unrealizedPnlPct >= 4.0 &&
+          openPos.unrealizedPnlPct >= 6.0 &&
           ((openPos.side === 'LONG' &&
-            ((micro?.takerDeltaPct ?? 0) <= -2 ||
-              tech.rsi14 >= 62 ||
+            ((micro?.takerDeltaPct ?? 0) <= -3 ||
+              tech.rsi14 >= 63 ||
               tech.smc.liquiditySweep === 'BEAR_SWEEP' ||
               tech.smc.orderBlockSignal === 'BEAR_OB_RETEST' ||
-              openPos.unrealizedPnlPct >= 6.5)) ||
+              openPos.unrealizedPnlPct >= 8.5)) ||
             (openPos.side === 'SHORT' &&
-              ((micro?.takerDeltaPct ?? 0) >= 2 ||
-                tech.rsi14 <= 38 ||
+              ((micro?.takerDeltaPct ?? 0) >= 3 ||
+                tech.rsi14 <= 37 ||
                 tech.smc.liquiditySweep === 'BULL_SWEEP' ||
                 tech.smc.orderBlockSignal === 'BULL_OB_RETEST' ||
-                openPos.unrealizedPnlPct >= 6.5)))
+                openPos.unrealizedPnlPct >= 8.5)))
       );
 
       const groqReady = hasGroqApiKey() && this.canCallGroqToday(isManualScan);
@@ -861,7 +857,7 @@ export class TradingDeskEngine {
         const oppositeSignal =
           (openPos.side === 'LONG' && decision.action === 'SELL') ||
           (openPos.side === 'SHORT' && decision.action === 'BUY');
-        if (oppositeSignal && openPos.unrealizedPnlPct >= 3.8 && decision.confidence >= this.risk.minConfidence) {
+        if (oppositeSignal && openPos.unrealizedPnlPct >= 5.5 && decision.confidence >= this.risk.minConfidence) {
           await this.closePosition(openPos.id, 'AI_EXIT');
         }
         return;
