@@ -11,7 +11,7 @@ interface CandleChartProps {
   currentPrice: number;
 }
 
-type IndicatorKey = 'ema' | 'ob' | 'fvg' | 'sweep' | 'poc' | 'cvd';
+type IndicatorKey = 'vwap' | 'ema' | 'ob' | 'fvg' | 'sweep' | 'poc' | 'cvd';
 
 function calcEmaSeries(values: number[], period: number): number[] {
   if (values.length === 0) return [];
@@ -29,13 +29,12 @@ export function CandleChart({ candles, position, trades, instId, currentPrice }:
   const [size, setSize] = useState({ width: 760, height: 290 });
   const [hoverLocalIdx, setHoverLocalIdx] = useState<number | null>(null);
 
-  // Zoom & Pan state
   const [visibleCount, setVisibleCount] = useState<number>(42);
   const [panOffset, setPanOffset] = useState<number>(0);
   const [touchMode, setTouchMode] = useState<'pan' | 'crosshair'>('pan');
 
-  // Toggleable indicator overlays
   const [indicators, setIndicators] = useState<Record<IndicatorKey, boolean>>({
+    vwap: true,
     ema: true,
     ob: true,
     fvg: false,
@@ -44,7 +43,6 @@ export function CandleChart({ candles, position, trades, instId, currentPrice }:
     cvd: true,
   });
 
-  // Gesture tracking refs
   const dragRef = useRef<{
     active: boolean;
     startX: number;
@@ -90,11 +88,11 @@ export function CandleChart({ candles, position, trades, instId, currentPrice }:
     [candles, startIdx, endIdx]
   );
 
-  // Precompute all indicators across full candle series
   const overlayData = useMemo(() => {
     const n = candles.length;
     if (n === 0) {
       return {
+        vwapSeries: [] as number[],
         ema9: [] as number[],
         ema21: [] as number[],
         ema50: [] as number[],
@@ -113,7 +111,17 @@ export function CandleChart({ candles, position, trades, instId, currentPrice }:
     const ema21 = calcEmaSeries(closes, 21);
     const ema50 = calcEmaSeries(closes, Math.min(50, n));
 
-    // ATR estimate for OB detection
+    // Rolling VWAP series
+    const vwapSeries: number[] = [];
+    let tpVolSum = 0;
+    let volSum = 0;
+    for (const c of candles) {
+      const typical = (c.high + c.low + c.close) / 3;
+      tpVolSum += typical * c.volume;
+      volSum += c.volume;
+      vwapSeries.push(volSum > 0 ? tpVolSum / volSum : c.close);
+    }
+
     let trSum = 0;
     const atrWin = Math.min(14, n - 1);
     for (let i = Math.max(1, n - atrWin); i < n; i++) {
@@ -123,7 +131,6 @@ export function CandleChart({ candles, position, trades, instId, currentPrice }:
     }
     const atr = atrWin > 0 ? trSum / atrWin : (closes[n - 1] ?? 1) * 0.004;
 
-    // Order Blocks (last 30 bars)
     const obs: Array<{ startIdx: number; low: number; high: number; bull: boolean }> = [];
     for (let i = Math.max(1, n - 32); i < n - 1; i++) {
       const ob = candles[i];
@@ -135,7 +142,6 @@ export function CandleChart({ candles, position, trades, instId, currentPrice }:
       }
     }
 
-    // Fair Value Gaps
     const fvgs: Array<{ startIdx: number; low: number; high: number; bull: boolean }> = [];
     for (let i = Math.max(2, n - 24); i < n; i++) {
       const c2 = candles[i - 2];
@@ -147,7 +153,6 @@ export function CandleChart({ candles, position, trades, instId, currentPrice }:
       }
     }
 
-    // BSL / SSL & Liquidity Sweeps
     const lookback = candles.slice(Math.max(0, n - 30), Math.max(1, n - 3));
     const bsl = lookback.length ? Math.max(...lookback.map((c) => c.high)) : candles[n - 1].high;
     const ssl = lookback.length ? Math.min(...lookback.map((c) => c.low)) : candles[n - 1].low;
@@ -158,7 +163,6 @@ export function CandleChart({ candles, position, trades, instId, currentPrice }:
       if (c.high > bsl && c.close < bsl) sweeps.push({ idx: i, price: c.high, bull: false });
     }
 
-    // Volume Profile POC
     const minLow = Math.min(...candles.map((c) => c.low));
     const maxHigh = Math.max(...candles.map((c) => c.high));
     const bins = 16;
@@ -174,7 +178,6 @@ export function CandleChart({ candles, position, trades, instId, currentPrice }:
     }
     const poc = minLow + (maxBin + 0.5) * step;
 
-    // Cumulative Volume Delta proxy from OHLCV
     const cvdSeries: number[] = [];
     let cum = 0;
     for (const c of candles) {
@@ -185,6 +188,7 @@ export function CandleChart({ candles, position, trades, instId, currentPrice }:
     }
 
     return {
+      vwapSeries,
       ema9,
       ema21,
       ema50,
@@ -245,7 +249,6 @@ export function CandleChart({ candles, position, trades, instId, currentPrice }:
     const bodyW = Math.max(2.5, Math.min(14, stepX * 0.64));
     const xForLocal = (localIdx: number) => padLeft + localIdx * stepX + stepX / 2;
 
-    // Grid
     ctx.strokeStyle = 'rgba(34, 211, 238, 0.09)';
     ctx.lineWidth = 1;
     ctx.font = '10px "JetBrains Mono", monospace';
@@ -264,7 +267,6 @@ export function CandleChart({ candles, position, trades, instId, currentPrice }:
       ctx.fillText(formatPrice(p), w - padRight + 6, y + 3);
     }
 
-    // Order Blocks overlay
     if (indicators.ob) {
       for (const ob of overlayData.obs) {
         const localStart = Math.max(0, ob.startIdx - startIdx);
@@ -284,7 +286,6 @@ export function CandleChart({ candles, position, trades, instId, currentPrice }:
       }
     }
 
-    // FVG overlay
     if (indicators.fvg) {
       for (const fvg of overlayData.fvgs) {
         const localStart = Math.max(0, fvg.startIdx - startIdx);
@@ -301,7 +302,6 @@ export function CandleChart({ candles, position, trades, instId, currentPrice }:
       }
     }
 
-    // POC line
     if (indicators.poc && overlayData.poc > 0) {
       const yPoc = Math.round(yFor(overlayData.poc)) + 0.5;
       if (yPoc >= padTop && yPoc <= padTop + priceH) {
@@ -319,7 +319,6 @@ export function CandleChart({ candles, position, trades, instId, currentPrice }:
       }
     }
 
-    // BSL / SSL lines
     if (indicators.sweep && overlayData.bsl > 0 && overlayData.ssl > 0) {
       const yBsl = Math.round(yFor(overlayData.bsl)) + 0.5;
       const ySsl = Math.round(yFor(overlayData.ssl)) + 0.5;
@@ -351,7 +350,6 @@ export function CandleChart({ candles, position, trades, instId, currentPrice }:
       }
     }
 
-    // Bottom sub-panel: CVD curve OR Volume histogram
     const subTop = padTop + priceH + 8;
     if (indicators.cvd) {
       const visCvd = overlayData.cvdSeries.slice(startIdx, endIdx);
@@ -382,7 +380,6 @@ export function CandleChart({ candles, position, trades, instId, currentPrice }:
       });
     }
 
-    // Candlesticks
     visibleCandles.forEach((c, i) => {
       const x = xForLocal(i);
       const isUp = c.close >= c.open;
@@ -402,12 +399,33 @@ export function CandleChart({ candles, position, trades, instId, currentPrice }:
       ctx.fillRect(x - bodyW / 2, topY, bodyW, bh);
     });
 
-    // EMA 9 / 21 / 50 curves
+    // VWAP Line (Pink/Magenta)
+    if (indicators.vwap && overlayData.vwapSeries.length > 0) {
+      const visVwap = overlayData.vwapSeries.slice(startIdx, endIdx);
+      ctx.strokeStyle = '#EC4899';
+      ctx.lineWidth = 1.75;
+      ctx.beginPath();
+      visVwap.forEach((v, i) => {
+        const x = xForLocal(i);
+        const y = yFor(v);
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+      const lastV = visVwap[visVwap.length - 1];
+      if (lastV !== undefined) {
+        const yLabel = Math.min(padTop + priceH - 4, Math.max(padTop + 10, yFor(lastV)));
+        ctx.fillStyle = '#EC4899';
+        ctx.font = 'bold 8.5px "JetBrains Mono", monospace';
+        ctx.fillText('VWAP', w - padRight - 28, yLabel - 4);
+      }
+    }
+
     if (indicators.ema) {
       const drawEma = (series: number[], color: string) => {
         const vis = series.slice(startIdx, endIdx);
         ctx.strokeStyle = color;
-        ctx.lineWidth = 1.3;
+        ctx.lineWidth = 1.25;
         ctx.beginPath();
         vis.forEach((v, i) => {
           const x = xForLocal(i);
@@ -422,7 +440,6 @@ export function CandleChart({ candles, position, trades, instId, currentPrice }:
       drawEma(overlayData.ema50, '#A855F7');
     }
 
-    // Liquidity Sweep markers
     if (indicators.sweep) {
       for (const sw of overlayData.sweeps) {
         if (sw.idx < startIdx || sw.idx >= endIdx) continue;
@@ -437,7 +454,6 @@ export function CandleChart({ candles, position, trades, instId, currentPrice }:
       }
     }
 
-    // Closed trade markers
     const pairTrades = trades.filter((t) => t.instId === instId).slice(0, 12);
     pairTrades.forEach((tr) => {
       const localIdx = visibleCandles.findIndex((c) => Math.abs(c.time - tr.closedAt) < 300_000);
@@ -453,7 +469,6 @@ export function CandleChart({ candles, position, trades, instId, currentPrice }:
       ctx.stroke();
     });
 
-    // Active position Entry, TP, SL
     if (position) {
       const drawLevel = (price: number, color: string, label: string, dashed = true) => {
         const y = Math.round(yFor(price)) + 0.5;
@@ -479,7 +494,6 @@ export function CandleChart({ candles, position, trades, instId, currentPrice }:
       drawLevel(position.entryPrice, '#F59E0B', 'ENTRY', false);
     }
 
-    // Live price line + pill
     const liveY = Math.min(padTop + priceH, Math.max(padTop, Math.round(yFor(currentPrice)) + 0.5));
     const isBull = visibleCandles.length > 1 ? currentPrice >= visibleCandles[0].open : true;
     const liveColor = isBull ? '#22D3EE' : '#F43F5E';
@@ -498,7 +512,6 @@ export function CandleChart({ candles, position, trades, instId, currentPrice }:
     ctx.font = 'bold 10px "JetBrains Mono", monospace';
     ctx.fillText(formatPrice(currentPrice), w - padRight + 6, liveY + 3.5);
 
-    // X-axis time labels
     ctx.fillStyle = '#64748B';
     ctx.font = '10px "JetBrains Mono", monospace';
     ctx.textAlign = 'center';
@@ -507,7 +520,6 @@ export function CandleChart({ candles, position, trades, instId, currentPrice }:
       ctx.fillText(formatShortTime(visibleCandles[i].time), xForLocal(i), h - 8);
     }
 
-    // Crosshair
     if (hoverLocalIdx !== null && visibleCandles[hoverLocalIdx]) {
       const x = xForLocal(hoverLocalIdx);
       ctx.strokeStyle = 'rgba(34, 211, 238, 0.6)';
@@ -561,11 +573,11 @@ export function CandleChart({ candles, position, trades, instId, currentPrice }:
 
   return (
     <div className="relative flex flex-col w-full h-full">
-      {/* Interactive Indicator & Zoom Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-1.5 px-3 pb-1.5">
         <div className="flex flex-wrap items-center gap-1">
           {(
             [
+              { id: 'vwap', label: 'VWAP' },
               { id: 'ema', label: 'EMA' },
               { id: 'ob', label: 'OB' },
               { id: 'fvg', label: 'FVG' },
@@ -582,7 +594,9 @@ export function CandleChart({ candles, position, trades, instId, currentPrice }:
                 onClick={() => toggleIndicator(item.id)}
                 className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold border transition-colors cursor-pointer ${
                   on
-                    ? 'bg-[#22D3EE]/15 text-[#22D3EE] border-[#22D3EE]/50'
+                    ? item.id === 'vwap'
+                      ? 'bg-[#EC4899]/20 text-[#F472B6] border-[#EC4899]/50'
+                      : 'bg-[#22D3EE]/15 text-[#22D3EE] border-[#22D3EE]/50'
                     : 'bg-[#060A11] text-[#64748B] border-[#1A2536] hover:text-[#E6EDF5]'
                 }`}
               >
@@ -596,7 +610,7 @@ export function CandleChart({ candles, position, trades, instId, currentPrice }:
           <button
             type="button"
             onClick={() => setTouchMode((m) => (m === 'pan' ? 'crosshair' : 'pan'))}
-            title="Toggle Drag Mode: Pan vs Crosshair"
+            title="Toggle Drag Mode: Move vs Inspect"
             className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold border inline-flex items-center gap-1 cursor-pointer ${
               touchMode === 'crosshair'
                 ? 'bg-[#A855F7]/20 text-[#C084FC] border-[#A855F7]/50'
@@ -633,7 +647,6 @@ export function CandleChart({ candles, position, trades, instId, currentPrice }:
         </div>
       </div>
 
-      {/* OHLC Readout */}
       {hoveredCandle && (
         <div className="flex flex-wrap items-center gap-3 px-4 pb-1 font-mono text-[11px] tabular-nums text-[#7C8EA6]">
           <span className="text-[#22D3EE]">{formatShortTime(hoveredCandle.time)}</span>
@@ -660,7 +673,6 @@ export function CandleChart({ candles, position, trades, instId, currentPrice }:
         </div>
       )}
 
-      {/* Interactive Pan/Zoom Canvas */}
       <div
         ref={containerRef}
         style={{ touchAction: 'pan-y' }}
