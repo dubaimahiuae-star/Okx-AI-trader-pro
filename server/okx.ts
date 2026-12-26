@@ -43,20 +43,38 @@ export interface SwapInstrumentInfo {
   fetchedAt: number;
 }
 
-// Clean 12 high-liquidity OKX Perpetual Swap pairs
+// 30 liquid, BTC-correlated OKX Perpetual Swap (-USDT-SWAP) pairs
 export const WATCH_PAIRS: WatchPairDef[] = [
   { instId: 'BTC-USDT', symbol: 'BTC', color: '#F59E0B', basePrice: 50000, volScale: 0.015 },
   { instId: 'ETH-USDT', symbol: 'ETH', color: '#6366F1', basePrice: 1600, volScale: 0.018 },
   { instId: 'SOL-USDT', symbol: 'SOL', color: '#0EA5E9', basePrice: 62, volScale: 0.025 },
+  { instId: 'XRP-USDT', symbol: 'XRP', color: '#0099F7', basePrice: 0.81, volScale: 0.022 },
+  { instId: 'BNB-USDT', symbol: 'BNB', color: '#F3BA2F', basePrice: 600, volScale: 0.018 },
+  { instId: 'DOGE-USDT', symbol: 'DOGE', color: '#D97706', basePrice: 0.05, volScale: 0.028 },
   { instId: 'SUI-USDT', symbol: 'SUI', color: '#38BDF8', basePrice: 0.6, volScale: 0.03 },
   { instId: 'AVAX-USDT', symbol: 'AVAX', color: '#E11D48', basePrice: 6, volScale: 0.025 },
   { instId: 'ADA-USDT', symbol: 'ADA', color: '#0033AD', basePrice: 0.13, volScale: 0.025 },
+  { instId: 'LINK-USDT', symbol: 'LINK', color: '#2A5ADA', basePrice: 12, volScale: 0.024 },
+  { instId: 'DOT-USDT', symbol: 'DOT', color: '#E6007A', basePrice: 4, volScale: 0.025 },
+  { instId: 'NEAR-USDT', symbol: 'NEAR', color: '#00C08B', basePrice: 2.5, volScale: 0.028 },
+  { instId: 'TRX-USDT', symbol: 'TRX', color: '#EF0027', basePrice: 0.25, volScale: 0.018 },
   { instId: 'ARB-USDT', symbol: 'ARB', color: '#7C3AED', basePrice: 0.11, volScale: 0.028 },
+  { instId: 'OP-USDT', symbol: 'OP', color: '#FF0420', basePrice: 0.7, volScale: 0.028 },
   { instId: 'APT-USDT', symbol: 'APT', color: '#14B8A6', basePrice: 0.35, volScale: 0.03 },
+  { instId: 'ATOM-USDT', symbol: 'ATOM', color: '#6F7390', basePrice: 4, volScale: 0.024 },
+  { instId: 'UNI-USDT', symbol: 'UNI', color: '#FF007A', basePrice: 6, volScale: 0.026 },
   { instId: 'AAVE-USDT', symbol: 'AAVE', color: '#B6509E', basePrice: 92, volScale: 0.025 },
+  { instId: 'LTC-USDT', symbol: 'LTC', color: '#345D9D', basePrice: 70, volScale: 0.02 },
+  { instId: 'BCH-USDT', symbol: 'BCH', color: '#8DC351', basePrice: 300, volScale: 0.022 },
+  { instId: 'ETC-USDT', symbol: 'ETC', color: '#328332', basePrice: 5, volScale: 0.024 },
+  { instId: 'FIL-USDT', symbol: 'FIL', color: '#0090FF', basePrice: 2, volScale: 0.028 },
+  { instId: 'INJ-USDT', symbol: 'INJ', color: '#00F2FE', basePrice: 8, volScale: 0.03 },
+  { instId: 'RENDER-USDT', symbol: 'RENDER', color: '#8B5CF6', basePrice: 1, volScale: 0.03 },
+  { instId: 'TIA-USDT', symbol: 'TIA', color: '#7B2BF9', basePrice: 2, volScale: 0.032 },
+  { instId: 'SEI-USDT', symbol: 'SEI', color: '#9B1C1C', basePrice: 0.15, volScale: 0.03 },
+  { instId: 'TON-USDT', symbol: 'TON', color: '#0098EA', basePrice: 2.5, volScale: 0.024 },
   { instId: 'ENA-USDT', symbol: 'ENA', color: '#22D3EE', basePrice: 0.13, volScale: 0.032 },
-  { instId: 'XRP-USDT', symbol: 'XRP', color: '#0099F7', basePrice: 0.81, volScale: 0.022 },
-  { instId: 'DOGE-USDT', symbol: 'DOGE', color: '#D97706', basePrice: 0.05, volScale: 0.028 },
+  { instId: 'PEPE-USDT', symbol: 'PEPE', color: '#3D9947', basePrice: 0.000004, volScale: 0.035 },
 ];
 
 const OKX_BASE_URL = 'https://www.okx.com';
@@ -626,7 +644,6 @@ export async function closeOkxSwapPosition(params: {
       data?: Array<{ instId?: string }>;
     };
 
-    // 51023 = position doesn't exist (already closed by OKX exchange TP/SL)
     if (!res.ok || (json.code !== '0' && json.code !== '51023')) {
       return {
         ok: false,
