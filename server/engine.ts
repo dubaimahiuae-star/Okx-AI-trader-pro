@@ -45,7 +45,7 @@ const CANDLE_MS = 300_000;
 const GROQ_DAILY_AUTO_CAP = 280;
 const GROQ_DAILY_HARD_CAP = 295;
 const MIN_ENTRY_SPACING_MS = 30_000;
-const ZOMBIE_TRADE_MAX_MS = 90 * 60_000; // Clean stagnant trades after 90 min
+const ZOMBIE_TRADE_MAX_MS = 90 * 60_000;
 
 function uid(prefix: string): string {
   return `${prefix}_${crypto.randomBytes(4).toString('hex')}`;
@@ -76,9 +76,6 @@ function generateInitialCandles(basePrice: number, volScale: number, count = 60)
   return candles;
 }
 
-// Staged 5x Exit Guard:
-// 1. At +0.90% price (+4.5% ROE): lock Breakeven + Fees (+0.20% price = +1.0% ROE)
-// 2. At +1.30%+ price (+6.5%+ ROE): trail 55% of peak move
 function computeStagedExitStop(
   side: 'LONG' | 'SHORT',
   entryPrice: number,
@@ -94,7 +91,7 @@ function computeStagedExitStop(
     return currentSl;
   }
 
-  const breakevenBuffer = 0.002; // +0.20% covers round-trip fees + small profit
+  const breakevenBuffer = 0.002;
   if (moveRatio < 0.013) {
     if (side === 'LONG') {
       return Math.max(currentSl, entryPrice * (1 + breakevenBuffer));
@@ -178,19 +175,20 @@ export class TradingDeskEngine {
   private telegramLastStatus: { ok: boolean; message: string; checkedAt: number } | null = null;
   private geminiLastError: string | null = null;
 
+  // Uses ~31.5% margin per trade = ~94.5% of equity across 3 simultaneous positions
   private risk: RiskConfig = {
     startingCapital: 120,
     tradesPerMinute: 3,
     scanIntervalSec: 8,
     maxOpenPositions: 3,
-    riskPerTradePct: 1.25,
-    maxPositionPct: 24,
+    riskPerTradePct: 2.0,
+    maxPositionPct: 31.5,
     leverage: 5,
     stopLossPct: 1.0,
     takeProfitPct: 2.0,
     trailingStopEnabled: true,
     trailingStopPct: 0.55,
-    maxDailyDrawdownPct: 6.5,
+    maxDailyDrawdownPct: 8.0,
     minConfidence: 72,
     cooldownLosses: 2,
     cooldownSec: 120,
@@ -290,7 +288,7 @@ export class TradingDeskEngine {
     this.pushFeed({
       type: 'SYSTEM',
       title: 'Institutional Engine Armed',
-      detail: `${WATCH_PAIRS.length} pairs · 15m HTF + ER + VWAP + CVD · 5x Futures + Breakeven Shield`,
+      detail: `${WATCH_PAIRS.length} pairs · 31.5%/trade (94.5% across 3 slots) · 5x Futures + Breakeven Shield`,
       source: 'Risk Guard',
     });
 
@@ -938,7 +936,7 @@ export class TradingDeskEngine {
     const maxNotional = equity * (this.risk.maxPositionPct / 100) * this.risk.leverage;
     const sizeUsd = Math.max(
       10,
-      Math.min(rawNotional, maxNotional, this.cashBalance * 0.92 * this.risk.leverage)
+      Math.min(rawNotional, maxNotional, this.cashBalance * 0.94 * this.risk.leverage)
     );
     const marginUsd = sizeUsd / this.risk.leverage;
 
@@ -1255,7 +1253,7 @@ export class TradingDeskEngine {
       scanIntervalSec: Math.round(clamp(patch.scanIntervalSec, this.risk.scanIntervalSec, 3, 60)),
       maxOpenPositions: Math.round(clamp(patch.maxOpenPositions, this.risk.maxOpenPositions, 1, 8)),
       riskPerTradePct: Number(clamp(patch.riskPerTradePct, this.risk.riskPerTradePct, 0.25, 10).toFixed(2)),
-      maxPositionPct: Number(clamp(patch.maxPositionPct, this.risk.maxPositionPct, 5, 80).toFixed(0)),
+      maxPositionPct: Number(clamp(patch.maxPositionPct, this.risk.maxPositionPct, 5, 80).toFixed(1)),
       leverage: Math.round(clamp(patch.leverage, this.risk.leverage, 1, 10)),
       stopLossPct: Number(clamp(patch.stopLossPct, this.risk.stopLossPct, 0.25, 10).toFixed(2)),
       takeProfitPct: Number(clamp(patch.takeProfitPct, this.risk.takeProfitPct, 0.5, 25).toFixed(2)),
