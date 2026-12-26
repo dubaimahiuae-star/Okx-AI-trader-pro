@@ -19,12 +19,15 @@ export interface TechnicalMetrics {
   ema9: number;
   ema21: number;
   ema50: number;
+  vwap: number;
+  vwapDistPct: number;
   macdHist: number;
   atrPct: number;
   volumeRatio: number;
   bbPercentB: number;
   momentum5: number;
   momentum15: number;
+  lastCandleBull: boolean;
   trendBias: 'bullish' | 'bearish' | 'neutral';
   regime: string;
   smc: SmartMoneyMetrics;
@@ -186,10 +189,24 @@ function computeSmartMoney(candles: Candle[], atr: number, price: number): Smart
 export function computeTechnicals(candles: Candle[]): TechnicalMetrics {
   const closes = candles.map((c) => c.close);
   const price = closes[closes.length - 1] ?? 1;
+  const lastCandle = candles[candles.length - 1];
+  const lastCandleBull = lastCandle ? lastCandle.close >= lastCandle.open : true;
+
   const ema9 = calcEma(closes.slice(-30), 9);
   const ema21 = calcEma(closes.slice(-45), 21);
   const ema50 = calcEma(closes, Math.min(50, closes.length));
   const rsi14 = calcRsi(closes, 14);
+
+  // Rolling VWAP across the 5h window
+  let tpVolSum = 0;
+  let volSum = 0;
+  for (const c of candles) {
+    const typical = (c.high + c.low + c.close) / 3;
+    tpVolSum += typical * c.volume;
+    volSum += c.volume;
+  }
+  const vwap = volSum > 0 ? tpVolSum / volSum : price;
+  const vwapDistPct = vwap > 0 ? ((price - vwap) / vwap) * 100 : 0;
 
   const macdSeries: number[] = [];
   for (let i = Math.max(0, closes.length - 15); i < closes.length; i++) {
@@ -241,14 +258,16 @@ export function computeTechnicals(candles: Candle[]): TechnicalMetrics {
   const smc = computeSmartMoney(candles, atr, price);
 
   let trendBias: 'bullish' | 'bearish' | 'neutral' = 'neutral';
-  if (ema9 > ema21 && price > ema50 && macdHist >= 0) trendBias = 'bullish';
-  else if (ema9 < ema21 && price < ema50 && macdHist <= 0) trendBias = 'bearish';
+  if (ema9 > ema21 && price >= vwap && macdHist >= 0) trendBias = 'bullish';
+  else if (ema9 < ema21 && price <= vwap && macdHist <= 0) trendBias = 'bearish';
 
   let regime = 'Consolidating';
   if (smc.liquiditySweep === 'BULL_SWEEP') regime = 'Bullish Liq Sweep';
   else if (smc.liquiditySweep === 'BEAR_SWEEP') regime = 'Bearish Liq Sweep';
   else if (smc.orderBlockSignal === 'BULL_OB_RETEST') regime = 'Bull Order Block';
   else if (smc.orderBlockSignal === 'BEAR_OB_RETEST') regime = 'Bear Order Block';
+  else if (Math.abs(vwapDistPct) <= 0.35 && trendBias === 'bullish') regime = 'VWAP Pullback Up';
+  else if (Math.abs(vwapDistPct) <= 0.35 && trendBias === 'bearish') regime = 'VWAP Reject Down';
   else if (atrPct > 1.2) regime = 'High Volatility';
   else if (trendBias === 'bullish' && volumeRatio >= 1.1) regime = 'Bullish Impulse';
   else if (trendBias === 'bearish' && volumeRatio >= 1.1) regime = 'Bearish Impulse';
@@ -263,12 +282,15 @@ export function computeTechnicals(candles: Candle[]): TechnicalMetrics {
     ema9,
     ema21,
     ema50,
+    vwap,
+    vwapDistPct,
     macdHist,
     atrPct,
     volumeRatio,
     bbPercentB,
     momentum5,
     momentum15,
+    lastCandleBull,
     trendBias,
     regime,
     smc,
@@ -281,7 +303,7 @@ export const BASE_AGENT_DEFS: Array<Omit<AgentNodeState, 'signal' | 'confidence'
   { id: 'rsi_reversion', name: 'RSI Reversion', shortLabel: 'RSI', category: 'technical', color: '#6366F1' },
   { id: 'macd_impulse', name: 'MACD Impulse', shortLabel: 'MACD', category: 'technical', color: '#0891B2' },
   { id: 'bollinger', name: 'Order Block & FVG', shortLabel: 'OB', category: 'technical', color: '#8B5CF6' },
-  { id: 'volume_profile', name: 'POC Volume Profile', shortLabel: 'POC', category: 'flow', color: '#F59E0B' },
+  { id: 'volume_profile', name: 'VWAP & POC', shortLabel: 'VWAP', category: 'flow', color: '#F59E0B' },
   { id: 'orderbook', name: 'L2 Orderbook Walls', shortLabel: 'OBD', category: 'flow', color: '#0EA5E9' },
   { id: 'whale_flow', name: 'Taker CVD Delta', shortLabel: 'CVD', category: 'flow', color: '#D97706' },
   { id: 'spread_guard', name: 'Spread Guard', shortLabel: 'SPR', category: 'risk', color: '#14B8A6' },
@@ -314,13 +336,28 @@ export function evaluateQuantDecision(params: {
   const macroEmaScore = clamp(((tech.price - tech.ema50) / (tech.price || 1)) * 12000, -100, 100);
   const momScore = clamp(tech.momentum5 * 55 + tech.momentum15 * 22, -100, 100);
   const macdScore = clamp((tech.macdHist / (tech.price || 1)) * 45000, -100, 100);
+
+  // VWAP Pullback Sweet-Spot Score: rewards early pullbacks near VWAP, penalizes late chasing
+  let vwapScore = 0;
+  if (tech.vwapDistPct >= -0.45 && tech.vwapDistPct <= 0.45 && tech.lastCandleBull) {
+    vwapScore = 45;
+  } else if (tech.vwapDistPct >= -0.45 && tech.vwapDistPct <= 0.45 && !tech.lastCandleBull) {
+    vwapScore = -45;
+  } else if (tech.vwapDistPct > 0.85) {
+    vwapScore = -35; // overextended above VWAP
+  } else if (tech.vwapDistPct < -0.85) {
+    vwapScore = 35; // overextended below VWAP
+  } else {
+    vwapScore = tech.price >= tech.vwap ? 22 : -22;
+  }
+
   const rsiScore =
-    tech.rsi14 >= 42 && tech.rsi14 <= 62
-      ? clamp((tech.rsi14 - 48) * 3.2, -25, 50)
-      : tech.rsi14 > 66
-        ? -clamp((tech.rsi14 - 64) * 4, 15, 90)
-        : tech.rsi14 < 34
-          ? clamp((36 - tech.rsi14) * 3.5, 15, 90)
+    tech.rsi14 >= 42 && tech.rsi14 <= 60
+      ? clamp((tech.rsi14 - 48) * 3.0, -20, 45)
+      : tech.rsi14 > 64
+        ? -clamp((tech.rsi14 - 62) * 4, 20, 90)
+        : tech.rsi14 < 36
+          ? clamp((38 - tech.rsi14) * 3.5, 20, 90)
           : 0;
 
   const sweepScore =
@@ -328,7 +365,6 @@ export function evaluateQuantDecision(params: {
   const obScore =
     (smc.orderBlockSignal === 'BULL_OB_RETEST' ? 60 : smc.orderBlockSignal === 'BEAR_OB_RETEST' ? -60 : 0) +
     (smc.fvgSignal === 'BULL_FVG' ? 28 : smc.fvgSignal === 'BEAR_FVG' ? -28 : 0);
-  const pocScore = tech.price >= smc.pocPrice ? 28 : -28;
   const mapScore =
     smc.heatmapBias === 'UPSIDE_MAGNET' ? 35 : smc.heatmapBias === 'DOWNSIDE_MAGNET' ? -35 : 0;
 
@@ -343,9 +379,9 @@ export function evaluateQuantDecision(params: {
           : 0
       : 0;
 
-  const techComposite = emaScore * 0.28 + macroEmaScore * 0.2 + macdScore * 0.18 + momScore * 0.16;
+  const techComposite = emaScore * 0.24 + macroEmaScore * 0.16 + macdScore * 0.18 + momScore * 0.14 + vwapScore * 0.28;
   const smcComposite = sweepScore * 0.35 + obScore * 0.25 + obdScore * 0.2 + cvdScore * 0.2;
-  const composite = techComposite * 0.55 + smcComposite * 0.45;
+  const composite = techComposite * 0.52 + smcComposite * 0.48;
 
   const toSignal = (score: number): TradeSide => {
     if (score >= 22) return 'BUY';
@@ -383,8 +419,8 @@ export function evaluateQuantDecision(params: {
               : 'No active OB/FVG retest';
         break;
       case 'volume_profile':
-        score = tech.volumeRatio >= 0.8 ? pocScore : 0;
-        note = `POC ${smc.pocPrice.toPrecision(5)} · Vol ${tech.volumeRatio.toFixed(2)}x`;
+        score = vwapScore;
+        note = `VWAP ${tech.vwapDistPct >= 0 ? '+' : ''}${tech.vwapDistPct.toFixed(2)}% · POC ${smc.pocPrice.toPrecision(5)}`;
         break;
       case 'orderbook':
         score = obdScore;
@@ -448,63 +484,68 @@ export function evaluateQuantDecision(params: {
   const orderflowBullOk = !micro || (micro.takerDeltaPct >= 2 && micro.orderbookImbalancePct >= 0);
   const orderflowBearOk = !micro || (micro.takerDeltaPct <= -2 && micro.orderbookImbalancePct <= 0);
 
+  // Anti-late-entry gates: block chasing moves far past VWAP or overextended 5-bar pumps/dumps
+  const notLateLong = tech.vwapDistPct <= 0.75 && tech.momentum5 <= 1.25 && tech.rsi14 <= 61;
+  const notLateShort = tech.vwapDistPct >= -0.75 && tech.momentum5 >= -1.25 && tech.rsi14 >= 39;
+
+  // Early Entry 1: Liquidity Sweep Reversal near VWAP/support
   const bullSweepReady =
     smc.liquiditySweep === 'BULL_SWEEP' &&
-    tech.rsi14 <= 62 &&
+    notLateLong &&
     bullCount > bearCount &&
     orderflowBullOk;
 
   const bearSweepReady =
     smc.liquiditySweep === 'BEAR_SWEEP' &&
-    tech.rsi14 >= 38 &&
+    notLateShort &&
     bearCount > bullCount &&
     orderflowBearOk;
 
+  // Early Entry 2: Order Block / FVG Retest + Bullish/Bearish Candle + Orderflow
   const bullObReady =
     (smc.orderBlockSignal === 'BULL_OB_RETEST' || smc.fvgSignal === 'BULL_FVG') &&
-    tech.rsi14 <= 62 &&
-    tech.momentum5 > -0.15 &&
-    bullCount >= 4 &&
+    notLateLong &&
+    tech.lastCandleBull &&
+    bullCount >= 3 &&
     bullCount > bearCount &&
     orderflowBullOk;
 
   const bearObReady =
     (smc.orderBlockSignal === 'BEAR_OB_RETEST' || smc.fvgSignal === 'BEAR_FVG') &&
-    tech.rsi14 >= 36 &&
-    tech.momentum5 < 0.15 &&
+    notLateShort &&
+    !tech.lastCandleBull &&
+    bearCount >= 3 &&
+    bearCount > bullCount &&
+    orderflowBearOk;
+
+  // Early Entry 3: VWAP Pullback Bounce (enters ON the pullback, not after a 25m breakout!)
+  const bullVwapPullback =
+    (tech.price > tech.ema50 || tech.ema9 > tech.ema21) &&
+    tech.vwapDistPct >= -0.45 &&
+    tech.vwapDistPct <= 0.45 &&
+    tech.rsi14 >= 40 &&
+    tech.rsi14 <= 59 &&
+    tech.lastCandleBull &&
+    tech.volumeRatio >= 0.75 &&
+    bullCount >= 4 &&
+    bullCount > bearCount &&
+    orderflowBullOk;
+
+  const bearVwapPullback =
+    (tech.price < tech.ema50 || tech.ema9 < tech.ema21) &&
+    tech.vwapDistPct >= -0.45 &&
+    tech.vwapDistPct <= 0.45 &&
+    tech.rsi14 >= 41 &&
+    tech.rsi14 <= 60 &&
+    !tech.lastCandleBull &&
+    tech.volumeRatio >= 0.75 &&
     bearCount >= 4 &&
     bearCount > bullCount &&
     orderflowBearOk;
 
-  const bullTrendSetup =
-    tech.price > tech.ema50 &&
-    tech.ema9 > tech.ema21 &&
-    tech.macdHist > 0 &&
-    tech.momentum5 > 0.06 &&
-    tech.rsi14 >= 42 &&
-    tech.rsi14 <= 64 &&
-    tech.volumeRatio >= 0.85 &&
-    bullCount >= 5 &&
-    bullCount > bearCount + 1 &&
-    composite >= 14 &&
-    orderflowBullOk;
-
-  const bearTrendSetup =
-    tech.price < tech.ema50 &&
-    tech.ema9 < tech.ema21 &&
-    tech.macdHist < 0 &&
-    tech.momentum5 < -0.06 &&
-    tech.rsi14 >= 34 &&
-    tech.rsi14 <= 58 &&
-    tech.volumeRatio >= 0.85 &&
-    bearCount >= 5 &&
-    bearCount > bullCount + 1 &&
-    composite <= -14 &&
-    orderflowBearOk;
-
   let action: TradeSide = 'SKIP';
   let confidence = Math.round(clamp(48 + Math.abs(composite) * 0.35, 40, 64));
-  let reason = `${tech.regime} — waiting for confirmed CVD + SMC/Trend alignment (${bullCount}B/${bearCount}S).`;
+  let reason = `${tech.regime} — VWAP ${tech.vwapDistPct >= 0 ? '+' : ''}${tech.vwapDistPct.toFixed(2)}% (${bullCount}B/${bearCount}S).`;
 
   if (drawdownPct >= maxDrawdownPct * 0.9) {
     action = 'SKIP';
@@ -514,37 +555,36 @@ export function evaluateQuantDecision(params: {
     action = 'SKIP';
     confidence = 82;
     reason = `Spread wide (${spreadBps.toFixed(1)} bps) — avoiding slippage.`;
-  } else if (bullSweepReady || bullObReady || bullTrendSetup) {
+  } else if (bullSweepReady || bullObReady || bullVwapPullback) {
     action = 'BUY';
     confidence = Math.round(
-      clamp(70 + Math.abs(composite) * 0.32 + (bullSweepReady ? 8 : 0), 70, 95)
+      clamp(71 + Math.abs(composite) * 0.28 + (bullSweepReady ? 7 : 0), 71, 95)
     );
     const tag = bullSweepReady
-      ? 'SMC BULL_SWEEP'
+      ? 'VWAP+BULL_SWEEP'
       : bullObReady
-        ? `SMC ${smc.orderBlockSignal !== 'NONE' ? smc.orderBlockSignal : smc.fvgSignal}`
-        : tech.regime;
-    reason = `${tag}: ${bullCount}B/${bearCount}S, CVD ${micro?.takerDeltaPct ?? 0}%, Book ${micro?.orderbookImbalancePct ?? 0}%, RSI ${tech.rsi14.toFixed(1)}.`;
-  } else if (bearSweepReady || bearObReady || bearTrendSetup) {
+        ? `VWAP+${smc.orderBlockSignal !== 'NONE' ? smc.orderBlockSignal : smc.fvgSignal}`
+        : 'VWAP_PULLBACK';
+    reason = `${tag} (${tech.vwapDistPct >= 0 ? '+' : ''}${tech.vwapDistPct.toFixed(2)}% VWAP): ${bullCount}B/${bearCount}S, CVD ${micro?.takerDeltaPct ?? 0}%, RSI ${tech.rsi14.toFixed(1)}.`;
+  } else if (bearSweepReady || bearObReady || bearVwapPullback) {
     if (params.hasOpenPosition || allowShorts) {
       action = 'SELL';
       confidence = Math.round(
-        clamp(70 + Math.abs(composite) * 0.32 + (bearSweepReady ? 8 : 0), 70, 95)
+        clamp(71 + Math.abs(composite) * 0.28 + (bearSweepReady ? 7 : 0), 71, 95)
       );
       const tag = bearSweepReady
-        ? 'SMC BEAR_SWEEP'
+        ? 'VWAP+BEAR_SWEEP'
         : bearObReady
-          ? `SMC ${smc.orderBlockSignal !== 'NONE' ? smc.orderBlockSignal : smc.fvgSignal}`
-          : tech.regime;
-      reason = `${tag}: ${bearCount}S/${bullCount}B, CVD ${micro?.takerDeltaPct ?? 0}%, Book ${micro?.orderbookImbalancePct ?? 0}%, RSI ${tech.rsi14.toFixed(1)}.`;
+          ? `VWAP+${smc.orderBlockSignal !== 'NONE' ? smc.orderBlockSignal : smc.fvgSignal}`
+          : 'VWAP_REJECT';
+      reason = `${tag} (${tech.vwapDistPct >= 0 ? '+' : ''}${tech.vwapDistPct.toFixed(2)}% VWAP): ${bearCount}S/${bullCount}B, CVD ${micro?.takerDeltaPct ?? 0}%, RSI ${tech.rsi14.toFixed(1)}.`;
     } else {
       action = 'SKIP';
       confidence = 60;
-      reason = `Bearish SMC/Trend setup (${bearCount}S) — flat with shorts disabled.`;
+      reason = `Bearish VWAP/SMC setup (${bearCount}S) — flat with shorts disabled.`;
     }
   }
 
-  // Tuned for 5x leverage: SL 0.95%–2.5% (-4.75% to -12.5% ROE), TP 1.9%–5.0% (+9.5% to +25% ROE)
   const stopLossPct = Number(clamp(Math.max(baseSlPct, tech.atrPct * 1.8, 0.95), 0.9, 2.5).toFixed(2));
   const takeProfitPct = Number(clamp(Math.max(baseTpPct, stopLossPct * 1.9), 1.8, 5.0).toFixed(2));
 
@@ -574,7 +614,7 @@ async function callGroqSignalAgent(prompt: string, isExitCheck = false): Promise
 
   const systemPrompt = isExitCheck
     ? 'You are an institutional crypto exit manager protecting peak profits on 5x leverage. Return ONLY valid JSON with keys: action ("BUY"|"SELL"|"SKIP"), confidence (0-100), stopLossPct (number), takeProfitPct (number), riskMultiplier (number), reason (string). If holding a profitable LONG and Taker CVD turns negative OR RSI >= 62 OR Ask Wall/BSL rejects price OR Bearish OB/Sweep appears, return SELL (confidence >= 72) to lock peak profit. If holding a profitable SHORT and Taker CVD turns positive OR RSI <= 38 OR Bid Wall/SSL bounces OR Bullish OB/Sweep appears, return BUY (confidence >= 72). If orderflow still favors the trade, return SKIP to HOLD.'
-    : 'You are an institutional Smart-Money & Orderflow crypto trader on 5x futures. Return ONLY valid JSON with keys: action ("BUY"|"SELL"|"SKIP"), confidence (0-100), stopLossPct (number), takeProfitPct (number), riskMultiplier (number), reason (string). STRICT RULES: (1) Never buy a Bullish Order Block or Sweep if Taker CVD is negative or bears outnumber bulls. (2) Only approve BUY/SELL (confidence >= 72) when Sweep/OB/FVG/Trend, Taker CVD, and L2 Orderbook Imbalance all confirm the same direction. (3) Keep stopLossPct 0.9%–2.2% and takeProfitPct 1.8%–4.2% (2:1 R:R for 5x).';
+    : 'You are an institutional VWAP, Smart-Money & Orderflow crypto trader on 5x futures. Return ONLY valid JSON with keys: action ("BUY"|"SELL"|"SKIP"), confidence (0-100), stopLossPct (number), takeProfitPct (number), riskMultiplier (number), reason (string). STRICT ANTI-LATE RULES: (1) Never buy LONG if price is already > +0.75% above VWAP or RSI > 61 (do not chase late). Never SHORT if price is < -0.75% below VWAP or RSI < 39. (2) Prefer early VWAP pullback bounces, fresh Liquidity Sweeps, or OB retests where Taker CVD & L2 Orderbook Imbalance confirm the turn. (3) Keep stopLossPct 0.9%–2.2% and takeProfitPct 1.8%–4.2%.';
 
   const errors: string[] = [];
   for (let attempt = 0; attempt < GROQ_MODELS.length; attempt++) {
@@ -678,11 +718,12 @@ export async function evaluateWithGeminiBrain(params: {
   const m = params.micro;
   const prompt = [
     `Pair: ${params.instId} on OKX 5x Futures (5m candles) | Price: ${params.tech.price}`,
-    `Regime: ${params.tech.regime} | Trend Bias: ${params.tech.trendBias}`,
+    `Regime: ${params.tech.regime} | Trend Bias: ${params.tech.trendBias} | Last Candle Bullish: ${params.tech.lastCandleBull}`,
     params.hasOpenPosition
       ? `ACTIVE POSITION: ${params.openPositionSide ?? 'OPEN'} | Current 5x ROE: ${(params.openPositionRoePct ?? 0).toFixed(2)}% (Decide TAKE-PROFIT EXIT vs HOLD)`
-      : `MODE: Entry Evaluation`,
-    `--- SMART MONEY & LIQUIDITY MAP ---`,
+      : `MODE: Early Pullback / SMC Entry Evaluation`,
+    `--- VWAP, SMART MONEY & LIQUIDITY MAP ---`,
+    `VWAP: ${params.tech.vwap.toPrecision(6)} (Distance from VWAP: ${params.tech.vwapDistPct >= 0 ? '+' : ''}${params.tech.vwapDistPct.toFixed(2)}%)`,
     `Liquidity Sweep: ${smc.liquiditySweep} (Level: ${smc.sweepLevel || 'n/a'})`,
     `Order Block: ${smc.orderBlockSignal} (Zone: ${smc.obZone}) | FVG: ${smc.fvgSignal}`,
     `Volume Profile POC: ${smc.pocPrice.toPrecision(6)} | BSL Pool: ${smc.bslPool.toPrecision(6)} | SSL Pool: ${smc.sslPool.toPrecision(6)} | Magnet: ${smc.heatmapBias}`,
@@ -723,7 +764,7 @@ export async function evaluateWithGeminiBrain(params: {
       stopLossPct: Number(clamp(Number(parsed.stopLossPct ?? quantBaseline.stopLossPct), 0.9, 2.5).toFixed(2)),
       takeProfitPct: Number(clamp(Number(parsed.takeProfitPct ?? quantBaseline.takeProfitPct), 1.8, 5.0).toFixed(2)),
       riskMultiplier: Number(clamp(Number(parsed.riskMultiplier ?? 1), 0.5, 1.25).toFixed(2)),
-      reason: String(parsed.reason || 'Groq AI SMC decision').slice(0, 140),
+      reason: String(parsed.reason || 'Groq AI VWAP/SMC decision').slice(0, 140),
       source: 'Groq AI',
       agentVotes: quantBaseline.agentVotes,
     };
