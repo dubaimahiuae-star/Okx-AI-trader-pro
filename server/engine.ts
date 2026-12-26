@@ -114,11 +114,13 @@ function computeFeeSafeTrailingStop(
   return Math.min(currentSl, locked, feeCeiling);
 }
 
+// Two-way BTC trend alignment guard + spread/RSI guard
 function shouldBlockEntry(params: {
   side: 'LONG' | 'SHORT';
   rsi: number;
   spreadBps: number;
   btcChangePct: number;
+  btcMom5: number;
 }): { blocked: boolean; reason: string } {
   if (params.spreadBps > 10) {
     return { blocked: true, reason: `Sniper guard: spread ${params.spreadBps.toFixed(1)} bps > 10` };
@@ -127,14 +129,20 @@ function shouldBlockEntry(params: {
     if (params.rsi >= 68) {
       return { blocked: true, reason: `Sniper guard: LONG RSI ${params.rsi.toFixed(1)} >= 68` };
     }
+    if (params.btcChangePct <= -0.8 || params.btcMom5 <= -0.35) {
+      return {
+        blocked: true,
+        reason: `BTC guard: BTC down (${params.btcChangePct.toFixed(1)}% / 5m ${params.btcMom5.toFixed(2)}%) - skip LONG`,
+      };
+    }
   } else {
     if (params.rsi <= 28) {
       return { blocked: true, reason: `Sniper guard: SHORT RSI ${params.rsi.toFixed(1)} <= 28` };
     }
-    if (params.btcChangePct >= 0.8) {
+    if (params.btcChangePct >= 0.8 || params.btcMom5 >= 0.35) {
       return {
         blocked: true,
-        reason: `Sniper guard: BTC +${params.btcChangePct.toFixed(1)}% upside - skip SHORT`,
+        reason: `BTC guard: BTC up (+${params.btcChangePct.toFixed(1)}% / 5m +${params.btcMom5.toFixed(2)}%) - skip SHORT`,
       };
     }
   }
@@ -246,7 +254,7 @@ export class TradingDeskEngine {
     spreadBps: 1.2,
     recommendation: 'SKIP',
     confidence: 60,
-    rationale: 'Scanning 12 OKX 5m pairs (orderbook, CVD, sweeps, OBs).',
+    rationale: 'Scanning 30 BTC-linked OKX pairs (VWAP, orderbook, CVD, sweeps, OBs).',
     source: 'Quant Engine',
     evaluatedAt: Date.now(),
   };
@@ -303,7 +311,7 @@ export class TradingDeskEngine {
     this.pushFeed({
       type: 'SYSTEM',
       title: 'Trading Desk Initialized',
-      detail: `${WATCH_PAIRS.length} liquid pairs · 5x Futures ready · SL ${this.risk.stopLossPct}% / TP ${this.risk.takeProfitPct}%`,
+      detail: `${WATCH_PAIRS.length} BTC-linked pairs · VWAP+SMC · 5x Futures ready · SL ${this.risk.stopLossPct}% / TP ${this.risk.takeProfitPct}%`,
       source: 'Risk Guard',
     });
 
@@ -883,12 +891,15 @@ export class TradingDeskEngine {
         if (this.getTradesInLastMinute() >= this.risk.tradesPerMinute) return;
         if (decision.confidence < this.risk.minConfidence) return;
 
-        const btcChangePct = this.tickers.get('BTC-USDT')?.changePct24h ?? 0;
+        const btcTicker = this.tickers.get('BTC-USDT');
+        const btcChangePct = btcTicker?.changePct24h ?? 0;
+        const btcMom5 = btcTicker?.momentumScore ?? 0;
         const guard = shouldBlockEntry({
           side,
           rsi: tech.rsi14,
           spreadBps: ticker.spreadBps,
           btcChangePct,
+          btcMom5,
         });
         if (guard.blocked) {
           this.pushFeed({
