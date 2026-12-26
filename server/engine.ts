@@ -23,10 +23,11 @@ import {
 } from './aiBrain.ts';
 import {
   WATCH_PAIRS,
+  closeOkxSwapPosition,
   fetchOkxCandles,
   fetchOkxMicrostructure,
   fetchOkxPublicTickers,
-  placeOkxSpotMarketOrder,
+  placeOkxSwapMarketOrder,
   testOkxConnection,
   type OkxCredentials,
   type OkxMicrostructure,
@@ -79,8 +80,9 @@ interface ExitGuardConfig {
   roundTripFeeBufferPct: number;
 }
 
+// Tuned for 5x leverage: arms at +0.90% price (+4.5% ROE), locks 60% of peak
 const DEFAULT_EXIT_GUARD: ExitGuardConfig = {
-  minTrailArmPct: 1.15,
+  minTrailArmPct: 0.9,
   trailLockFraction: 0.6,
   roundTripFeeBufferPct: 0.14,
 };
@@ -112,20 +114,29 @@ function computeFeeSafeTrailingStop(
   return Math.min(currentSl, locked, feeCeiling);
 }
 
-// Independent per-coin guard (no BTC/ETH directional blocking)
 function shouldBlockEntry(params: {
   side: 'LONG' | 'SHORT';
   rsi: number;
   spreadBps: number;
+  btcChangePct: number;
 }): { blocked: boolean; reason: string } {
   if (params.spreadBps > 10) {
     return { blocked: true, reason: `Sniper guard: spread ${params.spreadBps.toFixed(1)} bps > 10` };
   }
-  if (params.side === 'LONG' && params.rsi >= 68) {
-    return { blocked: true, reason: `Sniper guard: LONG RSI ${params.rsi.toFixed(1)} >= 68` };
-  }
-  if (params.side === 'SHORT' && params.rsi <= 28) {
-    return { blocked: true, reason: `Sniper guard: SHORT RSI ${params.rsi.toFixed(1)} <= 28` };
+  if (params.side === 'LONG') {
+    if (params.rsi >= 68) {
+      return { blocked: true, reason: `Sniper guard: LONG RSI ${params.rsi.toFixed(1)} >= 68` };
+    }
+  } else {
+    if (params.rsi <= 28) {
+      return { blocked: true, reason: `Sniper guard: SHORT RSI ${params.rsi.toFixed(1)} <= 28` };
+    }
+    if (params.btcChangePct >= 0.8) {
+      return {
+        blocked: true,
+        reason: `Sniper guard: BTC +${params.btcChangePct.toFixed(1)}% upside - skip SHORT`,
+      };
+    }
   }
   return { blocked: false, reason: '' };
 }
@@ -187,11 +198,11 @@ export class TradingDeskEngine {
     maxOpenPositions: 3,
     riskPerTradePct: 1.5,
     maxPositionPct: 30,
-    leverage: 3,
-    stopLossPct: 1.25,
-    takeProfitPct: 2.35,
+    leverage: 5,
+    stopLossPct: 1.0,
+    takeProfitPct: 2.0,
     trailingStopEnabled: true,
-    trailingStopPct: 0.7,
+    trailingStopPct: 0.55,
     maxDailyDrawdownPct: 6.5,
     minConfidence: 70,
     cooldownLosses: 2,
@@ -217,7 +228,7 @@ export class TradingDeskEngine {
     confidence: 60,
     reason: 'Syncing live OKX prices before scanning.',
     source: 'Quant Engine',
-    price: 94250,
+    price: 50000,
     timestamp: Date.now(),
   };
 
@@ -227,15 +238,15 @@ export class TradingDeskEngine {
     regime: 'Consolidating',
     score: 52,
     rsi14: 51,
-    emaFast: 94250,
-    emaSlow: 94210,
+    emaFast: 50000,
+    emaSlow: 49980,
     macdHist: 0,
     atrPct: 0.28,
     volumeRatio: 1.0,
     spreadBps: 1.2,
     recommendation: 'SKIP',
     confidence: 60,
-    rationale: 'Scanning OKX 5m orderbook, CVD, sweeps, and OBs.',
+    rationale: 'Scanning 12 OKX 5m pairs (orderbook, CVD, sweeps, OBs).',
     source: 'Quant Engine',
     evaluatedAt: Date.now(),
   };
@@ -292,7 +303,7 @@ export class TradingDeskEngine {
     this.pushFeed({
       type: 'SYSTEM',
       title: 'Trading Desk Initialized',
-      detail: `All ${WATCH_PAIRS.length} pairs active · 5m SMC+Orderflow · Groq AI Peak Exit + Entry`,
+      detail: `${WATCH_PAIRS.length} liquid pairs · 5x Futures ready · SL ${this.risk.stopLossPct}% / TP ${this.risk.takeProfitPct}%`,
       source: 'Risk Guard',
     });
 
@@ -642,7 +653,7 @@ export class TradingDeskEngine {
   private findProfitableOpenPositionToCheck(): string | undefined {
     const now = Date.now();
     for (const pos of this.positions) {
-      if (pos.unrealizedPnlPct < 2.8) continue;
+      if (pos.unrealizedPnlPct < 4.0) continue;
       const lastCheck = this.lastOpenCheckByPair.get(pos.instId) ?? 0;
       if (now - lastCheck >= 32_000) {
         return pos.instId;
@@ -720,19 +731,19 @@ export class TradingDeskEngine {
 
       const openNeedsPeakExitCheck = Boolean(
         openPos &&
-          openPos.unrealizedPnlPct >= 2.8 &&
+          openPos.unrealizedPnlPct >= 4.0 &&
           ((openPos.side === 'LONG' &&
             ((micro?.takerDeltaPct ?? 0) <= -2 ||
               tech.rsi14 >= 62 ||
               tech.smc.liquiditySweep === 'BEAR_SWEEP' ||
               tech.smc.orderBlockSignal === 'BEAR_OB_RETEST' ||
-              openPos.unrealizedPnlPct >= 4.0)) ||
+              openPos.unrealizedPnlPct >= 6.5)) ||
             (openPos.side === 'SHORT' &&
               ((micro?.takerDeltaPct ?? 0) >= 2 ||
                 tech.rsi14 <= 38 ||
                 tech.smc.liquiditySweep === 'BULL_SWEEP' ||
                 tech.smc.orderBlockSignal === 'BULL_OB_RETEST' ||
-                openPos.unrealizedPnlPct >= 4.0)))
+                openPos.unrealizedPnlPct >= 6.5)))
       );
 
       const groqReady = hasGroqApiKey() && this.canCallGroqToday(isManualScan);
@@ -858,7 +869,7 @@ export class TradingDeskEngine {
         const oppositeSignal =
           (openPos.side === 'LONG' && decision.action === 'SELL') ||
           (openPos.side === 'SHORT' && decision.action === 'BUY');
-        if (oppositeSignal && openPos.unrealizedPnlPct >= 2.7 && decision.confidence >= this.risk.minConfidence) {
+        if (oppositeSignal && openPos.unrealizedPnlPct >= 3.8 && decision.confidence >= this.risk.minConfidence) {
           await this.closePosition(openPos.id, 'AI_EXIT');
         }
         return;
@@ -872,10 +883,12 @@ export class TradingDeskEngine {
         if (this.getTradesInLastMinute() >= this.risk.tradesPerMinute) return;
         if (decision.confidence < this.risk.minConfidence) return;
 
+        const btcChangePct = this.tickers.get('BTC-USDT')?.changePct24h ?? 0;
         const guard = shouldBlockEntry({
           side,
           rsi: tech.rsi14,
           spreadBps: ticker.spreadBps,
+          btcChangePct,
         });
         if (guard.blocked) {
           this.pushFeed({
@@ -943,33 +956,40 @@ export class TradingDeskEngine {
       return { ok: false, message: 'Insufficient available cash margin.' };
     }
 
+    const slippage = this.risk.executionMode === 'paper' ? 0.00025 : 0;
+    const entryPrice = params.side === 'LONG' ? ticker.price * (1 + slippage) : ticker.price * (1 - slippage);
+
+    const stopLossPrice =
+      params.side === 'LONG' ? entryPrice * (1 - slPct / 100) : entryPrice * (1 + slPct / 100);
+    const takeProfitPrice =
+      params.side === 'LONG' ? entryPrice * (1 + tpPct / 100) : entryPrice * (1 - tpPct / 100);
+
     let orderId: string | undefined;
     if (this.risk.executionMode === 'okx-live' || this.risk.executionMode === 'okx-demo') {
       if (!this.okxCreds.apiKey || !this.okxCreds.secretKey || !this.okxCreds.passphrase) {
-        return { ok: false, message: 'OKX API credentials are required for live/demo order routing.' };
+        return { ok: false, message: 'OKX API credentials are required for live/demo Futures routing.' };
       }
-      if (params.side === 'SHORT') {
-        return {
-          ok: false,
-          message: 'OKX spot cash mode supports LONG entries only. Switch to Paper mode for shorts.',
-        };
-      }
-      const orderRes = await placeOkxSpotMarketOrder({
+
+      const orderRes = await placeOkxSwapMarketOrder({
         creds: {
           ...this.okxCreds,
           simulated: this.risk.executionMode === 'okx-demo',
         },
         instId: params.instId,
-        side: 'buy',
-        size: sizeUsd.toFixed(2),
-        tgtCcy: 'quote_ccy',
+        side: params.side,
+        sizeUsd,
+        markPrice: ticker.price,
+        leverage: this.risk.leverage,
+        stopLossPrice,
+        takeProfitPrice,
       });
+
       if (!orderRes.ok) {
         this.pushFeed({
           type: 'RISK',
           instId: params.instId,
           symbol: ticker.symbol,
-          title: 'OKX Order Rejected',
+          title: 'OKX Futures Order Rejected',
           detail: orderRes.message,
           source: 'Risk Guard',
         });
@@ -978,15 +998,8 @@ export class TradingDeskEngine {
       orderId = orderRes.orderId;
     }
 
-    const slippage = this.risk.executionMode === 'paper' ? 0.00025 : 0;
-    const entryPrice = params.side === 'LONG' ? ticker.price * (1 + slippage) : ticker.price * (1 - slippage);
-    const feeUsd = sizeUsd * 0.0006;
+    const feeUsd = sizeUsd * 0.0005;
     this.cashBalance = Math.max(0, this.cashBalance - marginUsd - feeUsd);
-
-    const stopLossPrice =
-      params.side === 'LONG' ? entryPrice * (1 - slPct / 100) : entryPrice * (1 + slPct / 100);
-    const takeProfitPrice =
-      params.side === 'LONG' ? entryPrice * (1 + tpPct / 100) : entryPrice * (1 - tpPct / 100);
 
     const position: Position = {
       id: uid('pos'),
@@ -1024,7 +1037,7 @@ export class TradingDeskEngine {
       instId: params.instId,
       symbol: ticker.symbol,
       price: entryPrice,
-      title: `${params.side === 'LONG' ? 'BUY' : 'SHORT'} ${ticker.symbol} ($${sizeUsd.toFixed(0)})`,
+      title: `${params.side === 'LONG' ? 'BUY' : 'SHORT'} ${ticker.symbol} ($${sizeUsd.toFixed(0)} · ${this.risk.leverage}x)`,
       detail: position.reason,
       source: position.source,
       confidence: position.confidence,
@@ -1058,7 +1071,7 @@ export class TradingDeskEngine {
     }
 
     this.emit();
-    return { ok: true, message: `Opened ${params.side} ${params.instId}`, position };
+    return { ok: true, message: `Opened ${this.risk.leverage}x ${params.side} ${params.instId}`, position };
   }
 
   public async closePosition(
@@ -1072,20 +1085,26 @@ export class TradingDeskEngine {
     const ticker = this.tickers.get(pos.instId);
     const markPrice = ticker?.price ?? pos.markPrice;
 
-    let orderId = pos.orderId;
+    const orderId = pos.orderId;
     if (this.risk.executionMode === 'okx-live' || this.risk.executionMode === 'okx-demo') {
-      if (pos.side === 'LONG') {
-        const res = await placeOkxSpotMarketOrder({
-          creds: {
-            ...this.okxCreds,
-            simulated: this.risk.executionMode === 'okx-demo',
-          },
+      const closeRes = await closeOkxSwapPosition({
+        creds: {
+          ...this.okxCreds,
+          simulated: this.risk.executionMode === 'okx-demo',
+        },
+        instId: pos.instId,
+        side: pos.side,
+      });
+      if (!closeRes.ok) {
+        this.pushFeed({
+          type: 'RISK',
           instId: pos.instId,
-          side: 'sell',
-          size: pos.quantity.toFixed(6),
-          tgtCcy: 'base_ccy',
+          symbol: pos.symbol,
+          title: 'OKX Close Warning',
+          detail: closeRes.message,
+          source: 'Risk Guard',
         });
-        if (res.ok) orderId = res.orderId;
+        return { ok: false, message: closeRes.message };
       }
     }
 
@@ -1096,7 +1115,7 @@ export class TradingDeskEngine {
         ? (exitPrice - pos.entryPrice) / pos.entryPrice
         : (pos.entryPrice - exitPrice) / pos.entryPrice;
 
-    const feeUsd = pos.sizeUsd * 0.0006;
+    const feeUsd = pos.sizeUsd * 0.0005;
     const grossPnl = rawRet * pos.sizeUsd;
     const netPnl = grossPnl - feeUsd;
     const pnlPct = pos.marginUsd > 0 ? (netPnl / pos.marginUsd) * 100 : 0;
@@ -1272,7 +1291,7 @@ export class TradingDeskEngine {
     this.pushFeed({
       type: 'SYSTEM',
       title: 'Risk Settings Updated',
-      detail: `${this.risk.tradesPerMinute} trades/min · Risk ${this.risk.riskPerTradePct}% · SL ${this.risk.stopLossPct}% / TP ${this.risk.takeProfitPct}% · ${this.risk.executionMode.toUpperCase()}`,
+      detail: `${this.risk.leverage}x · Risk ${this.risk.riskPerTradePct}% · SL ${this.risk.stopLossPct}% / TP ${this.risk.takeProfitPct}% · ${this.risk.executionMode.toUpperCase()}`,
       source: 'Risk Guard',
     });
 
