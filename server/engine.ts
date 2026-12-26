@@ -20,7 +20,6 @@ import {
   evaluateQuantDecision,
   evaluateWithGeminiBrain,
   hasGroqApiKey,
-  type TechnicalMetrics,
 } from './aiBrain.ts';
 import {
   WATCH_PAIRS,
@@ -45,7 +44,7 @@ const CANDLE_BAR = '5m';
 const CANDLE_MS = 300_000;
 const GROQ_DAILY_AUTO_CAP = 280;
 const GROQ_DAILY_HARD_CAP = 295;
-const MIN_ENTRY_SPACING_MS = 180_000; // Wait at least 3 min between auto-entries
+const MIN_ENTRY_SPACING_MS = 30_000; // 30s spacing between auto-entries
 
 function uid(prefix: string): string {
   return `${prefix}_${crypto.randomBytes(4).toString('hex')}`;
@@ -115,44 +114,20 @@ function computeFeeSafeTrailingStop(
   return Math.min(currentSl, locked, feeCeiling);
 }
 
-// Live 5m BTC Trend Lock (uses BTC's real-time 5m VWAP + EMA + Momentum, not stale 24h change)
+// Pure per-coin Sniper guard (no BTC directional lock)
 function shouldBlockEntry(params: {
   side: 'LONG' | 'SHORT';
   rsi: number;
   spreadBps: number;
-  btcTech: TechnicalMetrics | null;
 }): { blocked: boolean; reason: string } {
   if (params.spreadBps > 10) {
     return { blocked: true, reason: `Sniper guard: spread ${params.spreadBps.toFixed(1)} bps > 10` };
   }
-
-  const btc = params.btcTech;
-  if (params.side === 'LONG') {
-    if (params.rsi >= 68) {
-      return { blocked: true, reason: `Sniper guard: LONG RSI ${params.rsi.toFixed(1)} >= 68` };
-    }
-    if (
-      btc &&
-      (btc.trendBias === 'bearish' || btc.vwapDistPct <= -0.25 || btc.momentum5 <= -0.25)
-    ) {
-      return {
-        blocked: true,
-        reason: `BTC 5m guard: BTC bearish (VWAP ${btc.vwapDistPct.toFixed(2)}% / 5m ${btc.momentum5.toFixed(2)}%) - skip LONG`,
-      };
-    }
-  } else {
-    if (params.rsi <= 28) {
-      return { blocked: true, reason: `Sniper guard: SHORT RSI ${params.rsi.toFixed(1)} <= 28` };
-    }
-    if (
-      btc &&
-      (btc.trendBias === 'bullish' || btc.vwapDistPct >= 0.25 || btc.momentum5 >= 0.25)
-    ) {
-      return {
-        blocked: true,
-        reason: `BTC 5m guard: BTC bullish (VWAP +${btc.vwapDistPct.toFixed(2)}% / 5m +${btc.momentum5.toFixed(2)}%) - skip SHORT`,
-      };
-    }
+  if (params.side === 'LONG' && params.rsi >= 68) {
+    return { blocked: true, reason: `Sniper guard: LONG RSI ${params.rsi.toFixed(1)} >= 68` };
+  }
+  if (params.side === 'SHORT' && params.rsi <= 28) {
+    return { blocked: true, reason: `Sniper guard: SHORT RSI ${params.rsi.toFixed(1)} <= 28` };
   }
   return { blocked: false, reason: '' };
 }
@@ -263,7 +238,7 @@ export class TradingDeskEngine {
     spreadBps: 1.2,
     recommendation: 'SKIP',
     confidence: 60,
-    rationale: 'Scanning 30 BTC-linked OKX pairs (VWAP, orderbook, CVD, sweeps, OBs).',
+    rationale: 'Scanning 30 OKX pairs (Sniper Orderflow, VWAP, L2 Walls, Sweeps, OBs).',
     source: 'Quant Engine',
     evaluatedAt: Date.now(),
   };
@@ -320,7 +295,7 @@ export class TradingDeskEngine {
     this.pushFeed({
       type: 'SYSTEM',
       title: 'Trading Desk Initialized',
-      detail: `${WATCH_PAIRS.length} pairs · Live 5m BTC Trend Lock · VWAP+SMC · 5x Futures ready`,
+      detail: `${WATCH_PAIRS.length} pairs · Independent Sniper Orderflow + VWAP · 5x Futures ready`,
       source: 'Risk Guard',
     });
 
@@ -444,16 +419,7 @@ export class TradingDeskEngine {
         });
       }
 
-      // Always keep BTC 5m candles fresh for live BTC trend guard
-      if (includeCandles || Date.now() - (this.lastCandleFetchByPair.get('BTC-USDT') ?? 0) >= 60_000) {
-        const btcRes = await fetchOkxCandles('BTC-USDT', CANDLE_BAR, 60);
-        if (btcRes.ok && btcRes.candles.length >= 20) {
-          this.candlesByPair.set('BTC-USDT', btcRes.candles);
-          this.lastCandleFetchByPair.set('BTC-USDT', Date.now());
-        }
-      }
-
-      if (includeCandles && this.selectedInstId !== 'BTC-USDT') {
+      if (includeCandles) {
         const candleRes = await fetchOkxCandles(this.selectedInstId, CANDLE_BAR, 60);
         if (candleRes.ok && candleRes.candles.length >= 20) {
           this.candlesByPair.set(this.selectedInstId, candleRes.candles);
@@ -733,9 +699,6 @@ export class TradingDeskEngine {
       if (!ticker || !candles || candles.length < 15) return;
 
       const tech = computeTechnicals(candles);
-      const btcCandles = this.candlesByPair.get('BTC-USDT');
-      const btcTech = btcCandles && btcCandles.length >= 15 ? computeTechnicals(btcCandles) : null;
-
       const openPos = this.positions.find((p) => p.instId === instId);
       const dd = this.getCurrentDrawdownPct();
       const equity = this.getTotalEquity();
@@ -756,18 +719,7 @@ export class TradingDeskEngine {
       });
 
       const isManualScan = Boolean(forcedInstId);
-      const candidateSide: PositionSide | null =
-        quantDecision.action === 'BUY' ? 'LONG' : quantDecision.action === 'SELL' ? 'SHORT' : null;
-      const candidateAllowedByBtc =
-        candidateSide !== null &&
-        !shouldBlockEntry({
-          side: candidateSide,
-          rsi: tech.rsi14,
-          spreadBps: ticker.spreadBps,
-          btcTech,
-        }).blocked;
-
-      const hasCandidate = !openPos && candidateAllowedByBtc;
+      const hasCandidate = !openPos && (quantDecision.action === 'BUY' || quantDecision.action === 'SELL');
 
       const openNeedsPeakExitCheck = Boolean(
         openPos &&
@@ -928,7 +880,6 @@ export class TradingDeskEngine {
           side,
           rsi: tech.rsi14,
           spreadBps: ticker.spreadBps,
-          btcTech,
         });
         if (guard.blocked) {
           this.pushFeed({
