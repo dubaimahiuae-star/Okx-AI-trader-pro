@@ -197,7 +197,6 @@ export function computeTechnicals(candles: Candle[]): TechnicalMetrics {
   const ema50 = calcEma(closes, Math.min(50, closes.length));
   const rsi14 = calcRsi(closes, 14);
 
-  // Rolling VWAP across the 5h window
   let tpVolSum = 0;
   let volSum = 0;
   for (const c of candles) {
@@ -337,16 +336,15 @@ export function evaluateQuantDecision(params: {
   const momScore = clamp(tech.momentum5 * 55 + tech.momentum15 * 22, -100, 100);
   const macdScore = clamp((tech.macdHist / (tech.price || 1)) * 45000, -100, 100);
 
-  // VWAP Pullback Sweet-Spot Score: rewards early pullbacks near VWAP, penalizes late chasing
   let vwapScore = 0;
   if (tech.vwapDistPct >= -0.45 && tech.vwapDistPct <= 0.45 && tech.lastCandleBull) {
     vwapScore = 45;
   } else if (tech.vwapDistPct >= -0.45 && tech.vwapDistPct <= 0.45 && !tech.lastCandleBull) {
     vwapScore = -45;
   } else if (tech.vwapDistPct > 0.85) {
-    vwapScore = -35; // overextended above VWAP
+    vwapScore = -35;
   } else if (tech.vwapDistPct < -0.85) {
-    vwapScore = 35; // overextended below VWAP
+    vwapScore = 35;
   } else {
     vwapScore = tech.price >= tech.vwap ? 22 : -22;
   }
@@ -481,66 +479,69 @@ export function evaluateQuantDecision(params: {
   const bullCount = agentVotes.filter((v) => v.signal === 'BUY').length;
   const bearCount = agentVotes.filter((v) => v.signal === 'SELL').length;
 
-  const orderflowBullOk = !micro || (micro.takerDeltaPct >= 2 && micro.orderbookImbalancePct >= 0);
-  const orderflowBearOk = !micro || (micro.takerDeltaPct <= -2 && micro.orderbookImbalancePct <= 0);
+  const orderflowBullOk = !micro || (micro.takerDeltaPct >= 3 && micro.orderbookImbalancePct >= 2);
+  const orderflowBearOk = !micro || (micro.takerDeltaPct <= -3 && micro.orderbookImbalancePct <= -2);
 
-  // Anti-late-entry gates: block chasing moves far past VWAP or overextended 5-bar pumps/dumps
-  const notLateLong = tech.vwapDistPct <= 0.75 && tech.momentum5 <= 1.25 && tech.rsi14 <= 61;
-  const notLateShort = tech.vwapDistPct >= -0.75 && tech.momentum5 >= -1.25 && tech.rsi14 >= 39;
+  const notLateLong = tech.vwapDistPct <= 0.7 && tech.momentum5 <= 1.2 && tech.rsi14 <= 60;
+  const notLateShort = tech.vwapDistPct >= -0.7 && tech.momentum5 >= -1.2 && tech.rsi14 >= 40;
 
-  // Early Entry 1: Liquidity Sweep Reversal near VWAP/support
   const bullSweepReady =
     smc.liquiditySweep === 'BULL_SWEEP' &&
     notLateLong &&
-    bullCount > bearCount &&
+    bullCount > bearCount + 1 &&
     orderflowBullOk;
 
   const bearSweepReady =
     smc.liquiditySweep === 'BEAR_SWEEP' &&
     notLateShort &&
-    bearCount > bullCount &&
+    bearCount > bullCount + 1 &&
     orderflowBearOk;
 
-  // Early Entry 2: Order Block / FVG Retest + Bullish/Bearish Candle + Orderflow
   const bullObReady =
     (smc.orderBlockSignal === 'BULL_OB_RETEST' || smc.fvgSignal === 'BULL_FVG') &&
+    tech.price > tech.ema50 &&
     notLateLong &&
     tech.lastCandleBull &&
-    bullCount >= 3 &&
-    bullCount > bearCount &&
+    bullCount >= 4 &&
+    bullCount > bearCount + 1 &&
     orderflowBullOk;
 
   const bearObReady =
     (smc.orderBlockSignal === 'BEAR_OB_RETEST' || smc.fvgSignal === 'BEAR_FVG') &&
+    tech.price < tech.ema50 &&
     notLateShort &&
     !tech.lastCandleBull &&
-    bearCount >= 3 &&
-    bearCount > bullCount &&
+    bearCount >= 4 &&
+    bearCount > bullCount + 1 &&
     orderflowBearOk;
 
-  // Early Entry 3: VWAP Pullback Bounce (enters ON the pullback, not after a 25m breakout!)
+  // Strict AND alignment: Price > EMA50 AND EMA9 > EMA21 AND MACD > 0 near VWAP
   const bullVwapPullback =
-    (tech.price > tech.ema50 || tech.ema9 > tech.ema21) &&
-    tech.vwapDistPct >= -0.45 &&
+    tech.price > tech.ema50 &&
+    tech.ema9 > tech.ema21 &&
+    tech.macdHist > 0 &&
+    tech.vwapDistPct >= -0.35 &&
     tech.vwapDistPct <= 0.45 &&
-    tech.rsi14 >= 40 &&
-    tech.rsi14 <= 59 &&
+    tech.rsi14 >= 42 &&
+    tech.rsi14 <= 58 &&
     tech.lastCandleBull &&
-    tech.volumeRatio >= 0.75 &&
-    bullCount >= 4 &&
-    bullCount > bearCount &&
+    tech.volumeRatio >= 0.8 &&
+    bullCount >= 5 &&
+    bullCount > bearCount + 1 &&
     orderflowBullOk;
 
   const bearVwapPullback =
-    (tech.price < tech.ema50 || tech.ema9 < tech.ema21) &&
+    tech.price < tech.ema50 &&
+    tech.ema9 < tech.ema21 &&
+    tech.macdHist < 0 &&
     tech.vwapDistPct >= -0.45 &&
-    tech.vwapDistPct <= 0.45 &&
-    tech.rsi14 >= 41 &&
-    tech.rsi14 <= 60 &&
+    tech.vwapDistPct <= 0.35 &&
+    tech.rsi14 >= 42 &&
+    tech.rsi14 <= 58 &&
     !tech.lastCandleBull &&
-    tech.volumeRatio >= 0.75 &&
-    bearCount >= 4 &&
-    bearCount > bullCount &&
+    tech.volumeRatio >= 0.8 &&
+    bearCount >= 5 &&
+    bearCount > bullCount + 1 &&
     orderflowBearOk;
 
   let action: TradeSide = 'SKIP';
@@ -558,7 +559,7 @@ export function evaluateQuantDecision(params: {
   } else if (bullSweepReady || bullObReady || bullVwapPullback) {
     action = 'BUY';
     confidence = Math.round(
-      clamp(71 + Math.abs(composite) * 0.28 + (bullSweepReady ? 7 : 0), 71, 95)
+      clamp(72 + Math.abs(composite) * 0.25 + (bullSweepReady ? 6 : 0), 72, 95)
     );
     const tag = bullSweepReady
       ? 'VWAP+BULL_SWEEP'
@@ -570,7 +571,7 @@ export function evaluateQuantDecision(params: {
     if (params.hasOpenPosition || allowShorts) {
       action = 'SELL';
       confidence = Math.round(
-        clamp(71 + Math.abs(composite) * 0.28 + (bearSweepReady ? 7 : 0), 71, 95)
+        clamp(72 + Math.abs(composite) * 0.25 + (bearSweepReady ? 6 : 0), 72, 95)
       );
       const tag = bearSweepReady
         ? 'VWAP+BEAR_SWEEP'
@@ -614,7 +615,7 @@ async function callGroqSignalAgent(prompt: string, isExitCheck = false): Promise
 
   const systemPrompt = isExitCheck
     ? 'You are an institutional crypto exit manager protecting peak profits on 5x leverage. Return ONLY valid JSON with keys: action ("BUY"|"SELL"|"SKIP"), confidence (0-100), stopLossPct (number), takeProfitPct (number), riskMultiplier (number), reason (string). If holding a profitable LONG and Taker CVD turns negative OR RSI >= 62 OR Ask Wall/BSL rejects price OR Bearish OB/Sweep appears, return SELL (confidence >= 72) to lock peak profit. If holding a profitable SHORT and Taker CVD turns positive OR RSI <= 38 OR Bid Wall/SSL bounces OR Bullish OB/Sweep appears, return BUY (confidence >= 72). If orderflow still favors the trade, return SKIP to HOLD.'
-    : 'You are an institutional VWAP, Smart-Money & Orderflow crypto trader on 5x futures. Return ONLY valid JSON with keys: action ("BUY"|"SELL"|"SKIP"), confidence (0-100), stopLossPct (number), takeProfitPct (number), riskMultiplier (number), reason (string). STRICT ANTI-LATE RULES: (1) Never buy LONG if price is already > +0.75% above VWAP or RSI > 61 (do not chase late). Never SHORT if price is < -0.75% below VWAP or RSI < 39. (2) Prefer early VWAP pullback bounces, fresh Liquidity Sweeps, or OB retests where Taker CVD & L2 Orderbook Imbalance confirm the turn. (3) Keep stopLossPct 0.9%–2.2% and takeProfitPct 1.8%–4.2%.';
+    : 'You are an institutional VWAP, Smart-Money & Orderflow crypto trader on 5x futures. Return ONLY valid JSON with keys: action ("BUY"|"SELL"|"SKIP"), confidence (0-100), stopLossPct (number), takeProfitPct (number), riskMultiplier (number), reason (string). STRICT ANTI-LATE RULES: (1) Never buy LONG if price is already > +0.70% above VWAP or RSI > 60 (do not chase late). Never SHORT if price is < -0.70% below VWAP or RSI < 40. (2) Prefer early VWAP pullback bounces, fresh Liquidity Sweeps, or OB retests where Taker CVD & L2 Orderbook Imbalance confirm the turn. (3) Keep stopLossPct 0.9%–2.2% and takeProfitPct 1.8%–4.2%.';
 
   const errors: string[] = [];
   for (let attempt = 0; attempt < GROQ_MODELS.length; attempt++) {
