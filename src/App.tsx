@@ -17,7 +17,7 @@ import { SettingsDrawer } from './components/SettingsDrawer';
 import type { DeskState, RiskConfig } from './types';
 import { formatClock, formatDuration, formatPrice, formatUsd } from './utils/format';
 
-const DEFAULT_SERVER_URL = 'http://localhost:3000';
+const DEFAULT_SERVER_URL = 'https://okx-ai-trader-pro-production.up.railway.app';
 const API_BASE =
   typeof window !== 'undefined' &&
   window.location.protocol.startsWith('http') &&
