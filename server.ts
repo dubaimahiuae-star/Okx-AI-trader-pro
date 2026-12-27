@@ -20,12 +20,12 @@ app.use((req, res, next) => {
 app.disable('x-powered-by');
 app.use(express.json({ limit: '256kb' }));
 
-// Every change (orders, keys, settings) needs the ADMIN_TOKEN.
+// Every change (orders, keys, settings) needs the ADMIN_TOKEN if set.
 app.use('/api', (req, res, next) => {
   if (req.method === 'GET') return next();
   const token = process.env.ADMIN_TOKEN;
-  if (token && req.headers.authorization === `Bearer ${token}`) return next();
-  res.status(401).json({ ok: false, error: 'Set ADMIN_TOKEN on the server and enter it in the app.' });
+  if (!token || req.headers.authorization === `Bearer ${token}`) return next();
+  res.status(401).json({ ok: false, error: 'Unauthorized: invalid ADMIN_TOKEN' });
 });
 
 // Minimal protective response headers
@@ -85,11 +85,11 @@ app.post('/api/bot/scan', async (req: Request, res: Response) => {
     const engineAny = engine as unknown as Record<string, unknown>;
     const scanFn =
       typeof engineAny.runAiScanCycle === 'function'
-        ? (engineAny.runAiScanCycle as (pair?: string) => Promise<unknown> | unknown)
+        ? (engineAny.runAiScanCycle as (pair?: string) => Promise<unknown>)
         : null;
 
     if (!scanFn) {
-      res.status(500).json({ ok: false, error: 'runAiScanCycle not found on engine' });
+      res.status(500).json({ ok: false, error: 'runAiScanCycle not found' });
       return;
     }
 
@@ -100,7 +100,6 @@ app.post('/api/bot/scan', async (req: Request, res: Response) => {
     res.status(500).json({ ok: false, error });
   }
 });
-    
 
 app.post('/api/bot/reset', (req: Request, res: Response) => {
   const { startingCapital } = (req.body ?? {}) as { startingCapital?: unknown };
@@ -122,9 +121,10 @@ app.post('/api/pair/select', (req: Request, res: Response) => {
 app.post('/api/trade/manual', async (req: Request, res: Response) => {
   const { instId, side } = (req.body ?? {}) as { instId?: unknown; side?: unknown };
   if (typeof instId !== 'string' || (side !== 'LONG' && side !== 'SHORT')) {
-    res.status(400).json({ ok: false, error: 'Valid instId and side (LONG | SHORT) are required.' });
+    res.status(400).json({ ok: false, error: 'Valid instId and side (LONG or SHORT) are required.' });
     return;
   }
+
   const result = await engine.openPosition({
     instId: instId.trim(),
     side,
@@ -141,6 +141,7 @@ app.post('/api/position/close', async (req: Request, res: Response) => {
     res.status(400).json({ ok: false, error: 'positionId is required.' });
     return;
   }
+
   const result = await engine.closePosition(positionId.trim(), 'MANUAL');
   res.status(result.ok ? 200 : 400).json(result);
 });
@@ -166,9 +167,10 @@ app.post('/api/config/okx', (req: Request, res: Response) => {
     !secretKey.trim() ||
     !passphrase.trim()
   ) {
-    res.status(400).json({ ok: false, error: 'API key, secret key, and passphrase are all required.' });
+    res.status(400).json({ ok: false, error: 'API key, secret key, and passphrase are required.' });
     return;
   }
+
   engine.setOkxCredentials({
     apiKey,
     secretKey,
@@ -194,6 +196,7 @@ app.post('/api/config/telegram', (req: Request, res: Response) => {
     res.status(400).json({ ok: false, error: 'Telegram botToken and chatId are required.' });
     return;
   }
+
   engine.setTelegramCredentials({ botToken, chatId });
   res.json({ ok: true, credentials: engine.getState().credentials });
 });
