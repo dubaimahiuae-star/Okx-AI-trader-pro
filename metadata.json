@@ -1,0 +1,6 @@
+{
+  "name": "OKX AI Bot Trading Desk",
+  "description": "Autonomous AI-powered trading bot and real-time performance dashboard for OKX with multi-agent decision visualization, custom risk controls, live PnL and candlestick charts, and instant Telegram trade notifications.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
