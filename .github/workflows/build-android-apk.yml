@@ -33,7 +33,7 @@ jobs:
       - name: Generate Android project & sync
         run: |
           rm -rf android
-       npx cap add android
+          npx cap add android
           npx cap sync android
 
       - name: Build Debug APK
