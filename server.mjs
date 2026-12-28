@@ -10,7 +10,7 @@ const STATE_FILE = path.join(DATA_DIR, "astra_state.json");
 const SERVER_PIN = (process.env.ASTRA_PIN || "").trim();
 
 const DEFAULT_SETTINGS = {
-  mode: (process.env.TRADING_MODE || "paper").toLowerCase(), // "paper" | "demo" | "live"
+  mode: (process.env.TRADING_MODE || "paper").toLowerCase(),
   okxKey: process.env.OKX_API_KEY || "",
   okxSecret: process.env.OKX_SECRET || "",
   okxPass: process.env.OKX_PASSWORD || "",
@@ -21,16 +21,18 @@ const DEFAULT_SETTINGS = {
   tgToken: process.env.TG_TOKEN || "",
   tgChatId: process.env.TG_CHAT_ID || "",
   symbols: ["SOL-USDT-SWAP", "DOGE-USDT-SWAP", "SUI-USDT-SWAP"],
-  timeframe: "15m",
+  timeframe: "5m",
   leverage: 5,
   revThreshMult: 7.0,
   atrLength: 14,
+  exitMode: "next_signal", // "next_signal" | "trailing_sl"
+  emergencySlPct: 12.0,    // used in next_signal mode (0 = off)
   initialSlAtr: 3.0,
   maxHardSlPct: 6.0,
   breakevenAtr: 2.0,
   trailAtr: 3.5,
   allocPct: 28,
-  pollMs: 12000,
+  pollMs: 10000,
 };
 
 const state = {
@@ -64,7 +66,6 @@ function loadPersisted() {
       state.settings = {
         ...DEFAULT_SETTINGS,
         ...p.settings,
-        // Keep Railway env vars as fallback if saved value is blank
         okxKey: p.settings.okxKey || DEFAULT_SETTINGS.okxKey,
         okxSecret: p.settings.okxSecret || DEFAULT_SETTINGS.okxSecret,
         okxPass: p.settings.okxPass || DEFAULT_SETTINGS.okxPass,
@@ -83,7 +84,7 @@ function loadPersisted() {
     if (p.positions) state.positions = p.positions;
     if (p.lastClosedTs) state.lastClosedTs = p.lastClosedTs;
     if (typeof p.paused === "boolean") state.paused = p.paused;
-    logMsg(`Loaded persisted state (${state.scans} scans, ${Object.keys(state.positions).length} open pos).`);
+    logMsg(`Loaded state (${state.scans} scans, TF=${state.settings.timeframe}, Exit=${state.settings.exitMode}).`);
   } catch (e) {
     logMsg(`State load warning: ${e.message}`, "WARN");
   }
@@ -109,9 +110,7 @@ function savePersisted() {
       })
     );
     fs.renameSync(tmp, STATE_FILE);
-  } catch (e) {
-    // ignore disk errors
-  }
+  } catch {}
 }
 
 function logMsg(msg, level = "INFO") {
@@ -136,7 +135,6 @@ async function sendTelegram(text) {
   }
 }
 
-// ---------------- OKX v5 SIGNING & API ----------------
 function signOkx(secret, ts, method, reqPath, bodyStr) {
   return crypto.createHmac("sha256", secret).update(ts + method + reqPath + bodyStr).digest("base64");
 }
@@ -378,7 +376,7 @@ async function cancelExchangeAlgos(instId, algos = null) {
 }
 
 async function syncExchangeStopLoss(instId, posSide, szStr, slPrice) {
-  if (state.settings.mode === "paper") return;
+  if (state.settings.mode === "paper" || !slPrice || slPrice <= 0) return;
   const inst = state.instruments[instId] || { tickSz: 0.0001 };
   const slStr = formatTick(slPrice, inst.tickSz);
   const closeSide = posSide === "long" ? "sell" : "buy";
@@ -405,6 +403,17 @@ async function syncExchangeStopLoss(instId, posSide, szStr, slPrice) {
   else body.reduceOnly = true;
 
   await okxPrivate("POST", "/api/v5/trade/order-algo", body);
+}
+
+function calcInitialSL(side, fillPx, atr) {
+  const s = state.settings;
+  if (s.exitMode === "next_signal") {
+    if (!s.emergencySlPct || s.emergencySlPct <= 0) return 0;
+    const dist = fillPx * (s.emergencySlPct / 100);
+    return side === "long" ? fillPx - dist : fillPx + dist;
+  }
+  const dist = Math.min(s.initialSlAtr * atr, fillPx * (s.maxHardSlPct / 100));
+  return side === "long" ? fillPx - dist : fillPx + dist;
 }
 
 async function openPosition(instId, side, price, atr, reasonTag) {
@@ -435,8 +444,7 @@ async function openPosition(instId, side, price, atr, reasonTag) {
     }
   }
 
-  const slDist = Math.min(s.initialSlAtr * atr, fillPx * (s.maxHardSlPct / 100));
-  const initSl = side === "long" ? fillPx - slDist : fillPx + slDist;
+  const initSl = calcInitialSL(side, fillPx, atr);
 
   state.positions[instId] = {
     instId, side, sz, szStr, ctVal: inst.ctVal,
@@ -445,16 +453,19 @@ async function openPosition(instId, side, price, atr, reasonTag) {
     slPx: initSl, beLocked: false, openedAt: Date.now(),
   };
 
-  await syncExchangeStopLoss(instId, side, szStr, initSl);
+  if (initSl > 0) await syncExchangeStopLoss(instId, side, szStr, initSl);
   savePersisted();
 
-  const slPct = ((Math.abs(fillPx - initSl) / fillPx) * 100).toFixed(2);
-  logMsg(`OPEN ${side.toUpperCase()} ${instId} sz=${szStr} @ ${fillPx.toFixed(4)} | SL=${initSl.toFixed(4)} (-${slPct}%)`);
+  const slDesc = initSl > 0
+    ? `${initSl.toFixed(4)} (-${((Math.abs(fillPx - initSl) / fillPx) * 100).toFixed(1)}%)`
+    : "NONE (Exit Till Next Signal)";
+  logMsg(`OPEN ${side.toUpperCase()} ${instId} sz=${szStr} @ ${fillPx.toFixed(4)} | SL=${slDesc}`);
   await sendTelegram(
-    `🟢 <b>OPEN ${side.toUpperCase()}</b> • <code>${instId}</code>\n` +
+    `🟢 <b>OPEN ${side.toUpperCase()}</b> • <code>${instId}</code> (${s.timeframe})\n` +
       `Mode: <b>${s.mode.toUpperCase()} (${s.leverage}x Isolated)</b>\n` +
       `Entry: <code>${fillPx.toFixed(4)}</code> | Size: <code>${szStr}</code>\n` +
-      `Initial Hard SL: <code>${initSl.toFixed(4)}</code> (-${slPct}%)\nTrigger: ${reasonTag}`
+      `Exit Rule: <b>${s.exitMode === "next_signal" ? "Hold Till Next Signal" : "Trailing SL"}</b>\n` +
+      `Guard SL: <code>${slDesc}</code>\nTrigger: ${reasonTag}`
   );
 }
 
@@ -497,19 +508,32 @@ async function closePosition(instId, exitPx, reason) {
   );
 }
 
-async function manageTrailingSL(instId, markPx, atr) {
+async function managePositionStops(instId, markPx, atr) {
   const pos = state.positions[instId];
   if (!pos) return;
   const s = state.settings;
   const useAtr = atr > 0 ? atr : pos.atr;
 
-  if (s.mode === "paper") {
+  // Check emergency/trailing SL hit in Paper mode
+  if (s.mode === "paper" && pos.slPx > 0) {
     const hit = pos.side === "long" ? markPx <= pos.slPx : markPx >= pos.slPx;
     if (hit) {
-      await closePosition(instId, pos.slPx, pos.beLocked ? "Trailing Stop Loss Hit" : "Hard Stop Loss Hit");
+      await closePosition(
+        instId,
+        pos.slPx,
+        s.exitMode === "next_signal"
+          ? "Emergency Crash Guard SL"
+          : pos.beLocked
+          ? "Trailing Stop Loss Hit"
+          : "Hard Stop Loss Hit"
+      );
       return;
     }
   }
+
+  // In "next_signal" mode: do NOT tighten Break-Even or Trailing Stop Loss!
+  // Hold the trade until the next 7x ATR opposite signal comes.
+  if (s.exitMode === "next_signal") return;
 
   let slUpdated = false, justLockedBe = false;
   if (pos.side === "long") {
@@ -558,26 +582,24 @@ async function scanCycle() {
         const szNum = Math.abs(Number(p.pos || 0));
         if (szNum <= 0) continue;
         liveIds.add(p.instId);
-        // Adopt any live OKX position not yet tracked locally
         if (!state.positions[p.instId]) {
           const entry = Number(p.avgPx || 0);
           const side = p.posSide === "short" || (p.posSide === "net" && Number(p.pos) < 0) ? "short" : "long";
           const inst = state.instruments[p.instId] || { ctVal: 1 };
-          const atrEst = state.marketData[p.instId]?.atr || entry * 0.015;
-          const slDist = Math.min(s.initialSlAtr * atrEst, entry * (s.maxHardSlPct / 100));
+          const atrEst = state.marketData[p.instId]?.atr || entry * 0.005;
+          const slPx = calcInitialSL(side, entry, atrEst);
           state.positions[p.instId] = {
             instId: p.instId, side, sz: szNum, szStr: String(szNum), ctVal: inst.ctVal,
             marginUsed: (szNum * inst.ctVal * entry) / s.leverage,
             entryPx: entry, atr: atrEst, highPx: entry, lowPx: entry,
-            slPx: side === "long" ? entry - slDist : entry + slDist,
-            beLocked: false, openedAt: Date.now(),
+            slPx, beLocked: false, openedAt: Date.now(),
           };
-          await syncExchangeStopLoss(p.instId, side, String(szNum), state.positions[p.instId].slPx);
+          if (slPx > 0) await syncExchangeStopLoss(p.instId, side, String(szNum), slPx);
         }
       }
       for (const trackedId of Object.keys(state.positions)) {
         if (!liveIds.has(trackedId)) {
-          logMsg(`${trackedId} closed on OKX (Exchange SL filled).`);
+          logMsg(`${trackedId} closed on OKX.`);
           delete state.positions[trackedId];
         }
       }
@@ -598,7 +620,7 @@ async function scanCycle() {
         const sig = evaluateAGAIG(candles, s.atrLength, s.revThreshMult);
         state.marketData[sym] = { ...sig, lastPx, spreadBps };
 
-        if (state.positions[sym]) await manageTrailingSL(sym, lastPx, sig.atr);
+        if (state.positions[sym]) await managePositionStops(sym, lastPx, sig.atr);
 
         const prevTs = state.lastClosedTs[sym] || 0;
         if (sig.candleTs <= prevTs) continue;
@@ -606,18 +628,19 @@ async function scanCycle() {
 
         if (!sig.zzSwBull && !sig.zzSwBear) continue;
         const targetSide = sig.zzSwBull ? "long" : "short";
-        logMsg(`SIGNAL: ${sym} AGAIG ${s.revThreshMult}x ATR ${targetSide.toUpperCase()} @ ${lastPx.toFixed(4)}`);
+        logMsg(`SIGNAL (${s.timeframe}): ${sym} AGAIG ${s.revThreshMult}x ATR ${targetSide.toUpperCase()} @ ${lastPx.toFixed(4)}`);
 
+        // Exit current opposite trade when next signal arrives
         if (state.positions[sym]) {
           if (state.positions[sym].side === targetSide) continue;
-          await closePosition(sym, lastPx, `AGAIG ${s.revThreshMult}x ATR Flip`);
+          await closePosition(sym, lastPx, `Next AGAIG ${s.revThreshMult}x ATR Signal`);
         }
 
         const ai = await askGroqAI(sym, targetSide, sig);
         logMsg(`Groq AI [${sym} ${targetSide}]: approve=${ai.approve} (${ai.confidence}%) — ${ai.reason}`);
         if (!ai.approve) continue;
 
-        await openPosition(sym, targetSide, lastPx, sig.atr, `AGAIG ${s.revThreshMult}x ATR`);
+        await openPosition(sym, targetSide, lastPx, sig.atr, `AGAIG ${s.revThreshMult}x ATR (${s.timeframe})`);
       } catch (symErr) {
         logMsg(`${sym} error: ${symErr.message}`, "ERR");
       }
@@ -649,6 +672,8 @@ function sanitizeState() {
       leverage: s.leverage,
       revThreshMult: s.revThreshMult,
       atrLength: s.atrLength,
+      exitMode: s.exitMode,
+      emergencySlPct: s.emergencySlPct,
       initialSlAtr: s.initialSlAtr,
       maxHardSlPct: s.maxHardSlPct,
       breakevenAtr: s.breakevenAtr,
@@ -744,7 +769,7 @@ const server = http.createServer(async (req, res) => {
         if (body.tgToken) s.tgToken = body.tgToken.trim();
         if (body.tgChatId) s.tgChatId = body.tgChatId.trim();
         savePersisted();
-        if (body.test) await sendTelegram("✅ <b>OKX Astra AGAIG v3.8.1</b>\n24/7 Railway Telegram connected!");
+        if (body.test) await sendTelegram("✅ <b>OKX Astra AGAIG v3.8.1</b>\n5m Railway Telegram connected!");
         return sendJson(res, 200, { ok: true, state: sanitizeState() });
       }
 
@@ -755,6 +780,8 @@ const server = http.createServer(async (req, res) => {
         if (body.leverage) s.leverage = Math.max(1, Math.min(20, Number(body.leverage)));
         if (body.revThreshMult) s.revThreshMult = Number(body.revThreshMult);
         if (body.atrLength) s.atrLength = Number(body.atrLength);
+        if (body.exitMode) s.exitMode = body.exitMode;
+        if (typeof body.emergencySlPct === "number") s.emergencySlPct = Math.max(0, Math.min(18, body.emergencySlPct));
         if (body.initialSlAtr) s.initialSlAtr = Number(body.initialSlAtr);
         if (body.maxHardSlPct) s.maxHardSlPct = Number(body.maxHardSlPct);
         if (body.breakevenAtr) s.breakevenAtr = Number(body.breakevenAtr);
@@ -810,7 +837,6 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  // Optional: serve built frontend dist/ when visited in browser
   const distDir = path.resolve("dist");
   const target = path.join(distDir, urlPath === "/" ? "index.html" : urlPath);
   if (fs.existsSync(target) && fs.statSync(target).isFile()) {
@@ -819,14 +845,15 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(200, { "Content-Type": mime });
     return fs.createReadStream(target).pipe(res);
   }
-  sendJson(res, 200, { ok: true, service: "OKX Astra AGAIG 24/7 Railway Engine", scans: state.scans });
+  sendJson(res, 200, { ok: true, service: "OKX Astra AGAIG 5m Railway Engine", scans: state.scans });
 });
 
 loadPersisted();
-await syncServerAndInstruments();
-await scanCycle();
-setInterval(scanCycle, state.settings.pollMs);
 
 server.listen(PORT, "0.0.0.0", () => {
   logMsg(`Railway 24/7 Server listening on port ${PORT}`);
+  syncServerAndInstruments().then(() => {
+    scanCycle();
+    setInterval(scanCycle, state.settings.pollMs);
+  });
 });
