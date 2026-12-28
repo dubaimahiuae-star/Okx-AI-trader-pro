@@ -1,0 +1,832 @@
+import http from "node:http";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+
+const PORT = Number(process.env.PORT || 3000);
+const OKX_BASE = "https://www.okx.com";
+const DATA_DIR = process.env.RAILWAY_VOLUME_MOUNT_PATH || ".";
+const STATE_FILE = path.join(DATA_DIR, "astra_state.json");
+const SERVER_PIN = (process.env.ASTRA_PIN || "").trim();
+
+const DEFAULT_SETTINGS = {
+  mode: (process.env.TRADING_MODE || "paper").toLowerCase(), // "paper" | "demo" | "live"
+  okxKey: process.env.OKX_API_KEY || "",
+  okxSecret: process.env.OKX_SECRET || "",
+  okxPass: process.env.OKX_PASSWORD || "",
+  groqKey: process.env.GROQ_API_KEY || "",
+  groqModel: process.env.GROQ_MODEL || "openai/gpt-oss-20b",
+  useAi: (process.env.USE_GROQ_AI || "true") === "true",
+  tgEnabled: (process.env.TG_ENABLED || "false") === "true",
+  tgToken: process.env.TG_TOKEN || "",
+  tgChatId: process.env.TG_CHAT_ID || "",
+  symbols: ["SOL-USDT-SWAP", "DOGE-USDT-SWAP", "SUI-USDT-SWAP"],
+  timeframe: "15m",
+  leverage: 5,
+  revThreshMult: 7.0,
+  atrLength: 14,
+  initialSlAtr: 3.0,
+  maxHardSlPct: 6.0,
+  breakevenAtr: 2.0,
+  trailAtr: 3.5,
+  allocPct: 28,
+  pollMs: 12000,
+};
+
+const state = {
+  settings: { ...DEFAULT_SETTINGS },
+  paused: false,
+  startTime: Date.now(),
+  scans: 0,
+  wins: 0,
+  losses: 0,
+  realizedPnl: 0,
+  paperEquity: 1000,
+  liveEquity: 1000,
+  liveAvail: 1000,
+  peakEquity: 1000,
+  maxDdPct: 0,
+  posMode: "net_mode",
+  timeOffsetMs: 0,
+  instruments: {},
+  marketData: {},
+  positions: {},
+  lastClosedTs: {},
+  logs: [],
+  lastScanError: "",
+};
+
+function loadPersisted() {
+  try {
+    if (!fs.existsSync(STATE_FILE)) return;
+    const p = JSON.parse(fs.readFileSync(STATE_FILE, "utf8"));
+    if (p.settings) {
+      state.settings = {
+        ...DEFAULT_SETTINGS,
+        ...p.settings,
+        // Keep Railway env vars as fallback if saved value is blank
+        okxKey: p.settings.okxKey || DEFAULT_SETTINGS.okxKey,
+        okxSecret: p.settings.okxSecret || DEFAULT_SETTINGS.okxSecret,
+        okxPass: p.settings.okxPass || DEFAULT_SETTINGS.okxPass,
+        groqKey: p.settings.groqKey || DEFAULT_SETTINGS.groqKey,
+        tgToken: p.settings.tgToken || DEFAULT_SETTINGS.tgToken,
+        tgChatId: p.settings.tgChatId || DEFAULT_SETTINGS.tgChatId,
+      };
+    }
+    if (typeof p.scans === "number") state.scans = p.scans;
+    if (typeof p.wins === "number") state.wins = p.wins;
+    if (typeof p.losses === "number") state.losses = p.losses;
+    if (typeof p.realizedPnl === "number") state.realizedPnl = p.realizedPnl;
+    if (typeof p.paperEquity === "number") state.paperEquity = p.paperEquity;
+    if (typeof p.peakEquity === "number") state.peakEquity = p.peakEquity;
+    if (typeof p.maxDdPct === "number") state.maxDdPct = p.maxDdPct;
+    if (p.positions) state.positions = p.positions;
+    if (p.lastClosedTs) state.lastClosedTs = p.lastClosedTs;
+    if (typeof p.paused === "boolean") state.paused = p.paused;
+    logMsg(`Loaded persisted state (${state.scans} scans, ${Object.keys(state.positions).length} open pos).`);
+  } catch (e) {
+    logMsg(`State load warning: ${e.message}`, "WARN");
+  }
+}
+
+function savePersisted() {
+  try {
+    const tmp = `${STATE_FILE}.tmp`;
+    fs.writeFileSync(
+      tmp,
+      JSON.stringify({
+        settings: state.settings,
+        paused: state.paused,
+        scans: state.scans,
+        wins: state.wins,
+        losses: state.losses,
+        realizedPnl: state.realizedPnl,
+        paperEquity: state.paperEquity,
+        peakEquity: state.peakEquity,
+        maxDdPct: state.maxDdPct,
+        positions: state.positions,
+        lastClosedTs: state.lastClosedTs,
+      })
+    );
+    fs.renameSync(tmp, STATE_FILE);
+  } catch (e) {
+    // ignore disk errors
+  }
+}
+
+function logMsg(msg, level = "INFO") {
+  const t = new Date().toISOString().slice(11, 19);
+  const line = `[${t} UTC] [${level}] ${msg}`;
+  console.log(line);
+  state.logs.unshift(line);
+  if (state.logs.length > 100) state.logs.pop();
+}
+
+async function sendTelegram(text) {
+  const s = state.settings;
+  if (!s.tgEnabled || !s.tgToken || !s.tgChatId) return;
+  try {
+    await fetch(`https://api.telegram.org/bot${s.tgToken}/sendMessage`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ chat_id: s.tgChatId, text, parse_mode: "HTML" }),
+    });
+  } catch (e) {
+    logMsg(`Telegram failed: ${e.message}`, "WARN");
+  }
+}
+
+// ---------------- OKX v5 SIGNING & API ----------------
+function signOkx(secret, ts, method, reqPath, bodyStr) {
+  return crypto.createHmac("sha256", secret).update(ts + method + reqPath + bodyStr).digest("base64");
+}
+
+async function okxPublic(reqPath) {
+  const res = await fetch(`${OKX_BASE}${reqPath}`);
+  const data = await res.json();
+  if (data.code !== "0") throw new Error(data.msg || `OKX error ${data.code}`);
+  return data.data;
+}
+
+async function okxPrivate(method, reqPath, bodyObj = null) {
+  const s = state.settings;
+  if (!s.okxKey || !s.okxSecret || !s.okxPass) throw new Error("OKX API credentials missing.");
+  const ts = new Date(Date.now() + state.timeOffsetMs).toISOString();
+  const bodyStr = bodyObj ? JSON.stringify(bodyObj) : "";
+  const headers = {
+    "Content-Type": "application/json",
+    "OK-ACCESS-KEY": s.okxKey,
+    "OK-ACCESS-SIGN": signOkx(s.okxSecret, ts, method, reqPath, bodyStr),
+    "OK-ACCESS-TIMESTAMP": ts,
+    "OK-ACCESS-PASSPHRASE": s.okxPass,
+  };
+  if (s.mode === "demo") headers["x-simulated-trading"] = "1";
+
+  const res = await fetch(`${OKX_BASE}${reqPath}`, {
+    method,
+    headers,
+    body: bodyStr || undefined,
+  });
+  const data = await res.json();
+  if (data.code !== "0") throw new Error(data.data?.[0]?.sMsg || data.msg || `OKX code ${data.code}`);
+  return data.data;
+}
+
+async function setOkxLeverage(instId) {
+  if (state.settings.mode === "paper") return;
+  const lever = String(state.settings.leverage);
+  if (state.posMode === "long_short_mode") {
+    for (const posSide of ["long", "short"]) {
+      await okxPrivate("POST", "/api/v5/account/set-leverage", {
+        instId, lever, mgnMode: "isolated", posSide,
+      });
+    }
+  } else {
+    await okxPrivate("POST", "/api/v5/account/set-leverage", {
+      instId, lever, mgnMode: "isolated",
+    });
+  }
+}
+
+async function syncServerAndInstruments() {
+  try {
+    const tData = await okxPublic("/api/v5/public/time");
+    if (tData?.[0]?.ts) state.timeOffsetMs = Number(tData[0].ts) - Date.now();
+    const insts = await okxPublic("/api/v5/public/instruments?instType=SWAP");
+    for (const i of insts) {
+      state.instruments[i.instId] = {
+        ctVal: Number(i.ctVal || 1),
+        lotSz: Number(i.lotSz || 1),
+        minSz: Number(i.minSz || 1),
+        tickSz: Number(i.tickSz || 0.0001),
+      };
+    }
+    if (state.settings.mode !== "paper" && state.settings.okxKey) {
+      const cfg = await okxPrivate("GET", "/api/v5/account/config");
+      if (cfg?.[0]?.posMode) state.posMode = cfg[0].posMode;
+      for (const sym of state.settings.symbols) await setOkxLeverage(sym);
+      logMsg(`OKX connected (${state.posMode}, ${state.settings.leverage}x isolated).`);
+    }
+  } catch (e) {
+    logMsg(`Sync warning: ${e.message}`, "WARN");
+  }
+}
+
+function roundStep(val, step) {
+  if (!step || step <= 0) return val;
+  const decimals = (String(step).split(".")[1] || "").length;
+  return Number((Math.floor(val / step) * step).toFixed(decimals));
+}
+
+function formatTick(val, tickSz) {
+  const decimals = (String(tickSz).split(".")[1] || "").length;
+  return Number(val).toFixed(decimals);
+}
+
+// ---------------- AGAIG v3.8.1 (Wilder ATR + 7x ZigZag) ----------------
+function computeWilderATR(candles, length = 14) {
+  const n = candles.length;
+  const tr = new Array(n).fill(0);
+  for (let i = 0; i < n; i++) {
+    const { h, l } = candles[i];
+    if (i === 0) tr[i] = h - l;
+    else {
+      const pc = candles[i - 1].c;
+      tr[i] = Math.max(h - l, Math.abs(h - pc), Math.abs(l - pc));
+    }
+  }
+  const atr = new Array(n).fill(NaN);
+  if (n < length) return atr;
+  let sum = 0;
+  for (let i = 0; i < length; i++) sum += tr[i];
+  atr[length - 1] = sum / length;
+  const alpha = 1 / length;
+  for (let i = length; i < n; i++) atr[i] = atr[i - 1] * (1 - alpha) + tr[i] * alpha;
+  return atr;
+}
+
+function computeEMA(vals, span) {
+  const k = 2 / (span + 1);
+  const out = [vals[0]];
+  for (let i = 1; i < vals.length; i++) out.push(vals[i] * k + out[i - 1] * (1 - k));
+  return out;
+}
+
+function computeRSI(closes, len = 14) {
+  if (closes.length <= len) return 50;
+  let gains = 0, losses = 0;
+  for (let i = 1; i <= len; i++) {
+    const d = closes[i] - closes[i - 1];
+    if (d >= 0) gains += d; else losses -= d;
+  }
+  let avgG = gains / len, avgL = losses / len;
+  for (let i = len + 1; i < closes.length; i++) {
+    const d = closes[i] - closes[i - 1];
+    avgG = (avgG * (len - 1) + (d > 0 ? d : 0)) / len;
+    avgL = (avgL * (len - 1) + (d < 0 ? -d : 0)) / len;
+  }
+  if (avgL === 0) return 100;
+  return 100 - 100 / (1 + avgG / avgL);
+}
+
+function evaluateAGAIG(rawCandles, atrLen = 14, revMult = 7.0) {
+  const closed = [...rawCandles]
+    .reverse()
+    .map((c) => ({
+      ts: Number(c[0]), o: Number(c[1]), h: Number(c[2]),
+      l: Number(c[3]), c: Number(c[4]), v: Number(c[5]), closed: c[8] === "1",
+    }))
+    .filter((c) => c.closed);
+
+  if (closed.length < atrLen + 30) throw new Error("Insufficient closed candles");
+  const atrs = computeWilderATR(closed, atrLen);
+  const closes = closed.map((c) => c.c);
+  const vols = closed.map((c) => c.v);
+  const ema21 = computeEMA(closes, 21);
+  const ema55 = computeEMA(closes, 55);
+  const rsi = computeRSI(closes, 14);
+
+  let zzDir = 1;
+  let zzExt = closed[0].h;
+  let lastSwBull = false, lastSwBear = false;
+
+  for (let i = 0; i < closed.length; i++) {
+    const a = atrs[i];
+    if (Number.isNaN(a)) {
+      if (closed[i].h > zzExt) zzExt = closed[i].h;
+      continue;
+    }
+    const thresh = revMult * a;
+    let swBull = false, swBear = false;
+    if (zzDir > 0) {
+      if (closed[i].h > zzExt) zzExt = closed[i].h;
+      else if (zzExt - closed[i].l >= thresh) {
+        swBear = true; zzDir = -1; zzExt = closed[i].l;
+      }
+    } else {
+      if (closed[i].l < zzExt) zzExt = closed[i].l;
+      else if (closed[i].h - zzExt >= thresh) {
+        swBull = true; zzDir = 1; zzExt = closed[i].h;
+      }
+    }
+    if (i === closed.length - 1) {
+      lastSwBull = swBull; lastSwBear = swBear;
+    }
+  }
+
+  const last = closed[closed.length - 1];
+  const atr = atrs[closed.length - 1];
+  const avgVol = vols.slice(-21, -1).reduce((a, b) => a + b, 0) / 20 || 1;
+  const moveFromExt = zzDir > 0 ? Math.max(0, zzExt - last.l) : Math.max(0, last.h - zzExt);
+  const flipAtrDist = atr > 0 ? moveFromExt / atr : 0;
+
+  return {
+    candleTs: last.ts, close: last.c, atr,
+    atrPct: (atr / last.c) * 100, rsi,
+    ema21: ema21[ema21.length - 1], ema55: ema55[ema55.length - 1],
+    volRatio: last.v / avgVol, zzDir, zzExt,
+    zzSwBull: lastSwBull, zzSwBear: lastSwBear,
+    flipAtrDist, flipPct: Math.min(100, (flipAtrDist / revMult) * 100),
+  };
+}
+
+// ---------------- GROQ AI & EXCHANGE STOP LOSS ----------------
+async function askGroqAI(symbol, sideHint, sig) {
+  const s = state.settings;
+  if (!s.useAi) return { approve: true, confidence: 100, reason: "AI disabled; pure AGAIG 7x ATR." };
+  if (!s.groqKey) return { approve: true, confidence: 65, reason: "No Groq key; AGAIG rule active." };
+
+  const prompt = `Evaluate ${symbol} (${s.timeframe}, ${s.leverage}x isolated) ${sideHint} outlook.
+AGAIG 7x ATR ZigZag: dir=${sig.zzDir > 0 ? "UP-LEG" : "DOWN-LEG"}, flipProgress=${sig.flipAtrDist.toFixed(2)}/${s.revThreshMult} ATR.
+Close=${sig.close}, ATR=${sig.atrPct.toFixed(2)}%, RSI=${sig.rsi.toFixed(1)}, EMA21=${sig.ema21.toFixed(4)}, EMA55=${sig.ema55.toFixed(4)}, Vol=${sig.volRatio.toFixed(2)}x.
+Reply strictly in JSON: {"approve":true|false,"confidence":0-100,"reason":"max 14 words"}`;
+
+  try {
+    const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${s.groqKey}` },
+      body: JSON.stringify({
+        model: s.groqModel || "openai/gpt-oss-20b",
+        messages: [
+          { role: "system", content: "Return strictly raw JSON. No markdown." },
+          { role: "user", content: prompt },
+        ],
+        temperature: 0.1,
+        max_tokens: 140,
+      }),
+    });
+    const json = await res.json();
+    let txt = (json.choices?.[0]?.message?.content || "").trim();
+    txt = txt.replace(/^```json/i, "").replace(/^```/, "").replace(/```$/, "").trim();
+    const parsed = JSON.parse(txt);
+    return {
+      approve: Boolean(parsed.approve) && Number(parsed.confidence) >= 55,
+      confidence: Number(parsed.confidence || 50),
+      reason: String(parsed.reason || "OK"),
+    };
+  } catch (e) {
+    logMsg(`Groq fallback (allow): ${e.message}`, "WARN");
+    return { approve: true, confidence: 60, reason: "Groq fallback active." };
+  }
+}
+
+async function cancelExchangeAlgos(instId, algos = null) {
+  if (state.settings.mode === "paper") return;
+  const list = algos || await okxPrivate("GET", `/api/v5/trade/orders-algo-pending?instType=SWAP&instId=${instId}&ordType=conditional`);
+  if (!list.length) return;
+  await okxPrivate("POST", "/api/v5/trade/cancel-algos", list.map((a) => ({ algoId: a.algoId, instId })));
+}
+
+async function syncExchangeStopLoss(instId, posSide, szStr, slPrice) {
+  if (state.settings.mode === "paper") return;
+  const inst = state.instruments[instId] || { tickSz: 0.0001 };
+  const slStr = formatTick(slPrice, inst.tickSz);
+  const closeSide = posSide === "long" ? "sell" : "buy";
+  const existing = await okxPrivate("GET", `/api/v5/trade/orders-algo-pending?instType=SWAP&instId=${instId}&ordType=conditional`);
+
+  if (existing.length === 1) {
+    try {
+      await okxPrivate("POST", "/api/v5/trade/amend-algos", {
+        instId, algoId: existing[0].algoId, newSz: szStr, newSlTriggerPx: slStr, newSlOrdPx: "-1",
+      });
+      return;
+    } catch {
+      await cancelExchangeAlgos(instId, existing);
+    }
+  } else if (existing.length > 1) {
+    await cancelExchangeAlgos(instId, existing);
+  }
+
+  const body = {
+    instId, tdMode: "isolated", side: closeSide, ordType: "conditional",
+    sz: szStr, slTriggerPx: slStr, slOrdPx: "-1", slTriggerPxType: "last",
+  };
+  if (state.posMode === "long_short_mode") body.posSide = posSide;
+  else body.reduceOnly = true;
+
+  await okxPrivate("POST", "/api/v5/trade/order-algo", body);
+}
+
+async function openPosition(instId, side, price, atr, reasonTag) {
+  const s = state.settings;
+  if (Object.keys(state.positions).length >= 3 && !state.positions[instId]) {
+    logMsg(`Max 3 concurrent positions reached; skipped ${instId}.`);
+    return;
+  }
+  const inst = state.instruments[instId] || { ctVal: 1, lotSz: 1, minSz: 1, tickSz: 0.0001 };
+  const eq = s.mode === "paper" ? state.paperEquity : state.liveEquity;
+  const margin = eq * (s.allocPct / 100);
+  const notional = margin * s.leverage;
+  let sz = roundStep(notional / (price * inst.ctVal), inst.lotSz);
+  if (sz < inst.minSz) sz = inst.minSz;
+  const szStr = String(sz);
+
+  let fillPx = price;
+  if (s.mode !== "paper") {
+    const orderBody = {
+      instId, tdMode: "isolated", side: side === "long" ? "buy" : "sell", ordType: "market", sz: szStr,
+    };
+    if (state.posMode === "long_short_mode") orderBody.posSide = side;
+    const res = await okxPrivate("POST", "/api/v5/trade/order", orderBody);
+    const ordId = res?.[0]?.ordId;
+    if (ordId) {
+      const det = await okxPrivate("GET", `/api/v5/trade/order?instId=${instId}&ordId=${ordId}`);
+      if (det?.[0]?.avgPx && Number(det[0].avgPx) > 0) fillPx = Number(det[0].avgPx);
+    }
+  }
+
+  const slDist = Math.min(s.initialSlAtr * atr, fillPx * (s.maxHardSlPct / 100));
+  const initSl = side === "long" ? fillPx - slDist : fillPx + slDist;
+
+  state.positions[instId] = {
+    instId, side, sz, szStr, ctVal: inst.ctVal,
+    marginUsed: (sz * inst.ctVal * fillPx) / s.leverage,
+    entryPx: fillPx, atr, highPx: fillPx, lowPx: fillPx,
+    slPx: initSl, beLocked: false, openedAt: Date.now(),
+  };
+
+  await syncExchangeStopLoss(instId, side, szStr, initSl);
+  savePersisted();
+
+  const slPct = ((Math.abs(fillPx - initSl) / fillPx) * 100).toFixed(2);
+  logMsg(`OPEN ${side.toUpperCase()} ${instId} sz=${szStr} @ ${fillPx.toFixed(4)} | SL=${initSl.toFixed(4)} (-${slPct}%)`);
+  await sendTelegram(
+    `🟢 <b>OPEN ${side.toUpperCase()}</b> • <code>${instId}</code>\n` +
+      `Mode: <b>${s.mode.toUpperCase()} (${s.leverage}x Isolated)</b>\n` +
+      `Entry: <code>${fillPx.toFixed(4)}</code> | Size: <code>${szStr}</code>\n` +
+      `Initial Hard SL: <code>${initSl.toFixed(4)}</code> (-${slPct}%)\nTrigger: ${reasonTag}`
+  );
+}
+
+async function closePosition(instId, exitPx, reason) {
+  const pos = state.positions[instId];
+  if (!pos) return;
+  const s = state.settings;
+
+  if (s.mode !== "paper") {
+    const closeBody = {
+      instId, tdMode: "isolated", side: pos.side === "long" ? "sell" : "buy", ordType: "market", sz: pos.szStr,
+    };
+    if (state.posMode === "long_short_mode") closeBody.posSide = pos.side;
+    else closeBody.reduceOnly = true;
+    await okxPrivate("POST", "/api/v5/trade/order", closeBody);
+    await cancelExchangeAlgos(instId);
+  }
+
+  const dir = pos.side === "long" ? 1 : -1;
+  const pnl = dir * (exitPx - pos.entryPx) * pos.sz * pos.ctVal;
+  const roePct = pos.marginUsed > 0 ? (pnl / pos.marginUsed) * 100 : 0;
+
+  if (s.mode === "paper") state.paperEquity += pnl;
+  state.realizedPnl += pnl;
+  if (pnl >= 0) state.wins++; else state.losses++;
+
+  const eq = s.mode === "paper" ? state.paperEquity : state.liveEquity;
+  if (eq > state.peakEquity) state.peakEquity = eq;
+  const dd = ((eq - state.peakEquity) / state.peakEquity) * 100;
+  if (dd < state.maxDdPct) state.maxDdPct = dd;
+
+  delete state.positions[instId];
+  savePersisted();
+
+  logMsg(`CLOSE ${pos.side.toUpperCase()} ${instId} @ ${exitPx.toFixed(4)} | PnL=$${pnl.toFixed(2)} (${roePct.toFixed(1)}%) | ${reason}`);
+  await sendTelegram(
+    `${pnl >= 0 ? "✅" : "🛑"} <b>CLOSE ${pos.side.toUpperCase()}</b> • <code>${instId}</code>\n` +
+      `Reason: <b>${reason}</b>\nEntry: <code>${pos.entryPx.toFixed(4)}</code> → Exit: <code>${exitPx.toFixed(4)}</code>\n` +
+      `PnL: <b>${pnl >= 0 ? "+" : ""}$${pnl.toFixed(2)} (${roePct >= 0 ? "+" : ""}${roePct.toFixed(1)}% ROE)</b>`
+  );
+}
+
+async function manageTrailingSL(instId, markPx, atr) {
+  const pos = state.positions[instId];
+  if (!pos) return;
+  const s = state.settings;
+  const useAtr = atr > 0 ? atr : pos.atr;
+
+  if (s.mode === "paper") {
+    const hit = pos.side === "long" ? markPx <= pos.slPx : markPx >= pos.slPx;
+    if (hit) {
+      await closePosition(instId, pos.slPx, pos.beLocked ? "Trailing Stop Loss Hit" : "Hard Stop Loss Hit");
+      return;
+    }
+  }
+
+  let slUpdated = false, justLockedBe = false;
+  if (pos.side === "long") {
+    if (markPx > pos.highPx) pos.highPx = markPx;
+    if (!pos.beLocked && pos.highPx >= pos.entryPx + s.breakevenAtr * useAtr) {
+      const bePx = pos.entryPx * 1.0015;
+      if (bePx > pos.slPx) { pos.slPx = bePx; pos.beLocked = true; slUpdated = true; justLockedBe = true; }
+    }
+    const trailPx = pos.highPx - s.trailAtr * useAtr;
+    if (trailPx > pos.slPx) { pos.slPx = trailPx; slUpdated = true; }
+  } else {
+    if (markPx < pos.lowPx) pos.lowPx = markPx;
+    if (!pos.beLocked && pos.lowPx <= pos.entryPx - s.breakevenAtr * useAtr) {
+      const bePx = pos.entryPx * 0.9985;
+      if (bePx < pos.slPx) { pos.slPx = bePx; pos.beLocked = true; slUpdated = true; justLockedBe = true; }
+    }
+    const trailPx = pos.lowPx + s.trailAtr * useAtr;
+    if (trailPx < pos.slPx) { pos.slPx = trailPx; slUpdated = true; }
+  }
+
+  if (slUpdated) {
+    await syncExchangeStopLoss(instId, pos.side, pos.szStr, pos.slPx);
+    savePersisted();
+    logMsg(`TSL tightened ${instId} (${pos.side}) → ${pos.slPx.toFixed(4)} ${justLockedBe ? "[BE LOCKED]" : ""}`);
+    if (justLockedBe) await sendTelegram(`🔒 <b>Break-Even Locked</b> on <code>${instId}</code> • SL → <code>${pos.slPx.toFixed(4)}</code>`);
+  }
+}
+
+let scanning = false;
+async function scanCycle() {
+  if (state.paused || scanning) return;
+  scanning = true;
+  const s = state.settings;
+  state.scans++;
+
+  try {
+    if (s.mode !== "paper" && s.okxKey) {
+      const bal = await okxPrivate("GET", "/api/v5/account/balance?ccy=USDT");
+      const det = bal?.[0]?.details?.find((d) => d.ccy === "USDT") || {};
+      state.liveEquity = Number(det.eq || bal?.[0]?.totalEq || state.liveEquity);
+      state.liveAvail = Number(det.availEq || det.cashBal || state.liveEquity);
+
+      const okxPos = await okxPrivate("GET", "/api/v5/account/positions?instType=SWAP");
+      const liveIds = new Set();
+      for (const p of okxPos) {
+        const szNum = Math.abs(Number(p.pos || 0));
+        if (szNum <= 0) continue;
+        liveIds.add(p.instId);
+        // Adopt any live OKX position not yet tracked locally
+        if (!state.positions[p.instId]) {
+          const entry = Number(p.avgPx || 0);
+          const side = p.posSide === "short" || (p.posSide === "net" && Number(p.pos) < 0) ? "short" : "long";
+          const inst = state.instruments[p.instId] || { ctVal: 1 };
+          const atrEst = state.marketData[p.instId]?.atr || entry * 0.015;
+          const slDist = Math.min(s.initialSlAtr * atrEst, entry * (s.maxHardSlPct / 100));
+          state.positions[p.instId] = {
+            instId: p.instId, side, sz: szNum, szStr: String(szNum), ctVal: inst.ctVal,
+            marginUsed: (szNum * inst.ctVal * entry) / s.leverage,
+            entryPx: entry, atr: atrEst, highPx: entry, lowPx: entry,
+            slPx: side === "long" ? entry - slDist : entry + slDist,
+            beLocked: false, openedAt: Date.now(),
+          };
+          await syncExchangeStopLoss(p.instId, side, String(szNum), state.positions[p.instId].slPx);
+        }
+      }
+      for (const trackedId of Object.keys(state.positions)) {
+        if (!liveIds.has(trackedId)) {
+          logMsg(`${trackedId} closed on OKX (Exchange SL filled).`);
+          delete state.positions[trackedId];
+        }
+      }
+    }
+
+    for (const sym of s.symbols) {
+      try {
+        const [candles, tickers] = await Promise.all([
+          okxPublic(`/api/v5/market/candles?instId=${sym}&bar=${s.timeframe}&limit=200`),
+          okxPublic(`/api/v5/market/ticker?instId=${sym}`),
+        ]);
+        const tick = tickers[0];
+        const lastPx = Number(tick.last);
+        const ask = Number(tick.askPx || lastPx);
+        const bid = Number(tick.bidPx || lastPx);
+        const spreadBps = lastPx > 0 ? ((ask - bid) / lastPx) * 10000 : 0;
+
+        const sig = evaluateAGAIG(candles, s.atrLength, s.revThreshMult);
+        state.marketData[sym] = { ...sig, lastPx, spreadBps };
+
+        if (state.positions[sym]) await manageTrailingSL(sym, lastPx, sig.atr);
+
+        const prevTs = state.lastClosedTs[sym] || 0;
+        if (sig.candleTs <= prevTs) continue;
+        state.lastClosedTs[sym] = sig.candleTs;
+
+        if (!sig.zzSwBull && !sig.zzSwBear) continue;
+        const targetSide = sig.zzSwBull ? "long" : "short";
+        logMsg(`SIGNAL: ${sym} AGAIG ${s.revThreshMult}x ATR ${targetSide.toUpperCase()} @ ${lastPx.toFixed(4)}`);
+
+        if (state.positions[sym]) {
+          if (state.positions[sym].side === targetSide) continue;
+          await closePosition(sym, lastPx, `AGAIG ${s.revThreshMult}x ATR Flip`);
+        }
+
+        const ai = await askGroqAI(sym, targetSide, sig);
+        logMsg(`Groq AI [${sym} ${targetSide}]: approve=${ai.approve} (${ai.confidence}%) — ${ai.reason}`);
+        if (!ai.approve) continue;
+
+        await openPosition(sym, targetSide, lastPx, sig.atr, `AGAIG ${s.revThreshMult}x ATR`);
+      } catch (symErr) {
+        logMsg(`${sym} error: ${symErr.message}`, "ERR");
+      }
+    }
+    state.lastScanError = "";
+    savePersisted();
+  } catch (e) {
+    state.lastScanError = e.message;
+    logMsg(`Cycle error: ${e.message}`, "ERR");
+  } finally {
+    scanning = false;
+  }
+}
+
+// ---------------- HTTP API SERVER ----------------
+function sanitizeState() {
+  const s = state.settings;
+  return {
+    settings: {
+      mode: s.mode,
+      hasOkxKey: Boolean(s.okxKey && s.okxSecret && s.okxPass),
+      hasGroqKey: Boolean(s.groqKey),
+      groqModel: s.groqModel,
+      useAi: s.useAi,
+      tgEnabled: s.tgEnabled,
+      hasTg: Boolean(s.tgToken && s.tgChatId),
+      symbols: s.symbols,
+      timeframe: s.timeframe,
+      leverage: s.leverage,
+      revThreshMult: s.revThreshMult,
+      atrLength: s.atrLength,
+      initialSlAtr: s.initialSlAtr,
+      maxHardSlPct: s.maxHardSlPct,
+      breakevenAtr: s.breakevenAtr,
+      trailAtr: s.trailAtr,
+      allocPct: s.allocPct,
+      pollMs: s.pollMs,
+    },
+    paused: state.paused,
+    uptimeSec: Math.floor((Date.now() - state.startTime) / 1000),
+    scans: state.scans,
+    wins: state.wins,
+    losses: state.losses,
+    realizedPnl: state.realizedPnl,
+    paperEquity: state.paperEquity,
+    liveEquity: state.liveEquity,
+    liveAvail: state.liveAvail,
+    maxDdPct: state.maxDdPct,
+    posMode: state.posMode,
+    marketData: state.marketData,
+    positions: state.positions,
+    logs: state.logs,
+    lastScanError: state.lastScanError,
+  };
+}
+
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    let raw = "";
+    req.on("data", (c) => (raw += c));
+    req.on("end", () => {
+      try { resolve(raw ? JSON.parse(raw) : {}); } catch (e) { reject(e); }
+    });
+    req.on("error", reject);
+  });
+}
+
+function sendJson(res, code, obj) {
+  res.writeHead(code, {
+    "Content-Type": "application/json",
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Headers": "Content-Type, x-astra-pin",
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+  });
+  res.end(JSON.stringify(obj));
+}
+
+const server = http.createServer(async (req, res) => {
+  if (req.method === "OPTIONS") {
+    res.writeHead(204, {
+      "Access-Control-Allow-Origin": "*",
+      "Access-Control-Allow-Headers": "Content-Type, x-astra-pin",
+      "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    });
+    return res.end();
+  }
+
+  const urlPath = (req.url || "/").split("?")[0];
+
+  if (urlPath.startsWith("/api/")) {
+    if (SERVER_PIN && req.headers["x-astra-pin"] !== SERVER_PIN) {
+      return sendJson(res, 401, { ok: false, error: "Invalid Server PIN" });
+    }
+    try {
+      if (urlPath === "/api/state" && req.method === "GET") {
+        return sendJson(res, 200, { ok: true, state: sanitizeState() });
+      }
+      const body = req.method === "POST" ? await readJsonBody(req) : {};
+
+      if (urlPath === "/api/pause") {
+        state.paused = Boolean(body.paused);
+        savePersisted();
+        logMsg(state.paused ? "Bot PAUSED from mobile." : "Bot RESUMED from mobile.");
+        return sendJson(res, 200, { ok: true, state: sanitizeState() });
+      }
+
+      if (urlPath === "/api/keys") {
+        const s = state.settings;
+        if (body.mode) s.mode = body.mode;
+        if (body.okxKey) s.okxKey = body.okxKey.trim();
+        if (body.okxSecret) s.okxSecret = body.okxSecret.trim();
+        if (body.okxPass) s.okxPass = body.okxPass.trim();
+        if (body.groqKey) s.groqKey = body.groqKey.trim();
+        if (body.groqModel) s.groqModel = body.groqModel.trim();
+        if (typeof body.useAi === "boolean") s.useAi = body.useAi;
+        savePersisted();
+        await syncServerAndInstruments();
+        return sendJson(res, 200, { ok: true, state: sanitizeState() });
+      }
+
+      if (urlPath === "/api/telegram") {
+        const s = state.settings;
+        if (typeof body.tgEnabled === "boolean") s.tgEnabled = body.tgEnabled;
+        if (body.tgToken) s.tgToken = body.tgToken.trim();
+        if (body.tgChatId) s.tgChatId = body.tgChatId.trim();
+        savePersisted();
+        if (body.test) await sendTelegram("✅ <b>OKX Astra AGAIG v3.8.1</b>\n24/7 Railway Telegram connected!");
+        return sendJson(res, 200, { ok: true, state: sanitizeState() });
+      }
+
+      if (urlPath === "/api/settings") {
+        const s = state.settings;
+        if (Array.isArray(body.symbols) && body.symbols.length) s.symbols = body.symbols.slice(0, 3);
+        if (body.timeframe) s.timeframe = body.timeframe;
+        if (body.leverage) s.leverage = Math.max(1, Math.min(20, Number(body.leverage)));
+        if (body.revThreshMult) s.revThreshMult = Number(body.revThreshMult);
+        if (body.atrLength) s.atrLength = Number(body.atrLength);
+        if (body.initialSlAtr) s.initialSlAtr = Number(body.initialSlAtr);
+        if (body.maxHardSlPct) s.maxHardSlPct = Number(body.maxHardSlPct);
+        if (body.breakevenAtr) s.breakevenAtr = Number(body.breakevenAtr);
+        if (body.trailAtr) s.trailAtr = Number(body.trailAtr);
+        if (body.allocPct) s.allocPct = Math.max(5, Math.min(32, Number(body.allocPct)));
+        savePersisted();
+        await syncServerAndInstruments();
+        await scanCycle();
+        return sendJson(res, 200, { ok: true, state: sanitizeState() });
+      }
+
+      if (urlPath === "/api/scan") {
+        const sym = body.symbol || state.settings.symbols[0];
+        const m = state.marketData[sym];
+        if (!m) return sendJson(res, 400, { ok: false, error: "Market data warming up" });
+        const ai = await askGroqAI(sym, m.zzDir > 0 ? "UP-LEG" : "DOWN-LEG", m);
+        return sendJson(res, 200, { ok: true, ai });
+      }
+
+      if (urlPath === "/api/trade") {
+        const sym = body.symbol;
+        const side = body.side;
+        const m = state.marketData[sym];
+        if (!m) return sendJson(res, 400, { ok: false, error: "No price data yet" });
+        if (state.positions[sym]?.side && state.positions[sym].side !== side) {
+          await closePosition(sym, m.lastPx, "Manual Flip");
+        }
+        if (!state.positions[sym]) await openPosition(sym, side, m.lastPx, m.atr, "Manual 5x Trade");
+        return sendJson(res, 200, { ok: true, state: sanitizeState() });
+      }
+
+      if (urlPath === "/api/close") {
+        if (body.all) {
+          for (const sym of Object.keys(state.positions)) {
+            const px = state.marketData[sym]?.lastPx || state.positions[sym].entryPx;
+            await closePosition(sym, px, "Close All");
+          }
+        } else if (body.symbol && state.positions[body.symbol]) {
+          const px = state.marketData[body.symbol]?.lastPx || state.positions[body.symbol].entryPx;
+          await closePosition(body.symbol, px, "Manual Close");
+        }
+        return sendJson(res, 200, { ok: true, state: sanitizeState() });
+      }
+
+      if (urlPath === "/api/clear-logs") {
+        state.logs = [];
+        return sendJson(res, 200, { ok: true, state: sanitizeState() });
+      }
+
+      return sendJson(res, 404, { ok: false, error: "Unknown endpoint" });
+    } catch (e) {
+      return sendJson(res, 500, { ok: false, error: e.message });
+    }
+  }
+
+  // Optional: serve built frontend dist/ when visited in browser
+  const distDir = path.resolve("dist");
+  const target = path.join(distDir, urlPath === "/" ? "index.html" : urlPath);
+  if (fs.existsSync(target) && fs.statSync(target).isFile()) {
+    const ext = path.extname(target);
+    const mime = ext === ".js" ? "application/javascript" : ext === ".css" ? "text/css" : "text/html";
+    res.writeHead(200, { "Content-Type": mime });
+    return fs.createReadStream(target).pipe(res);
+  }
+  sendJson(res, 200, { ok: true, service: "OKX Astra AGAIG 24/7 Railway Engine", scans: state.scans });
+});
+
+loadPersisted();
+await syncServerAndInstruments();
+await scanCycle();
+setInterval(scanCycle, state.settings.pollMs);
+
+server.listen(PORT, "0.0.0.0", () => {
+  logMsg(`Railway 24/7 Server listening on port ${PORT}`);
+});
