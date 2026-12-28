@@ -1,9 +1,13 @@
-import type { CapacitorConfig } from '@capacitor/cli';
-
-const config: CapacitorConfig = {
-  appId: 'com.mahi.okxaitrader',
-  appName: 'okx AI trader pro',
-  webDir: 'dist'
-};
-
-export default config;
+{
+  "appId": "com.astra.agaig.bot",
+  "appName": "OKX Astra AGAIG",
+  "webDir": "www",
+  "server": {
+    "androidScheme": "https"
+  },
+  "plugins": {
+    "CapacitorHttp": {
+      "enabled": true
+    }
+  }
+}
