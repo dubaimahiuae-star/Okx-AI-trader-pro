@@ -3,6 +3,7 @@ import React, { useEffect, useRef, useState } from "react";
 const CONN_STORAGE = "astra_railway_conn_v1";
 
 type TradeMode = "paper" | "demo" | "live";
+type ExitMode = "next_signal" | "trailing_sl";
 type Side = "long" | "short";
 
 interface MarketSnapshot {
@@ -48,6 +49,8 @@ interface ServerState {
     leverage: number;
     revThreshMult: number;
     atrLength: number;
+    exitMode: ExitMode;
+    emergencySlPct: number;
     initialSlAtr: number;
     maxHardSlPct: number;
     breakevenAtr: number;
@@ -99,11 +102,10 @@ export default function App() {
   const [connStatus, setConnStatus] = useState<"connected" | "offline" | "unset">("unset");
   const [connError, setConnError] = useState<string>("");
   const [selectedSymbol, setSelectedSymbol] = useState<string>("SOL-USDT-SWAP");
-  const [nodeInspect, setNodeInspect] = useState("TAP NODE TO INSPECT • 24/7 RAILWAY");
+  const [nodeInspect, setNodeInspect] = useState("TAP NODE TO INSPECT • 5m NEXT-SIGNAL");
   const [aiAdvice, setAiAdvice] = useState("Tap SCAN to query Groq AI on Railway.");
   const [openModal, setOpenModal] = useState<null | "keys" | "tg" | "settings">(null);
 
-  // Modal fields
   const [fUrl, setFUrl] = useState(serverUrl);
   const [fPin, setFPin] = useState(serverPin);
   const [fMode, setFMode] = useState<TradeMode>("paper");
@@ -119,10 +121,12 @@ export default function App() {
   const [fTgChat, setFTgChat] = useState("");
 
   const [fSyms, setFSyms] = useState("SOL-USDT-SWAP,DOGE-USDT-SWAP,SUI-USDT-SWAP");
-  const [fTf, setFTf] = useState("15m");
+  const [fTf, setFTf] = useState("5m");
   const [fLev, setFLev] = useState(5);
   const [fRev, setFRev] = useState(7.0);
   const [fAtr, setFAtr] = useState(14);
+  const [fExitMode, setFExitMode] = useState<ExitMode>("next_signal");
+  const [fEmergSl, setFEmergSl] = useState(12.0);
   const [fInitSl, setFInitSl] = useState(3.0);
   const [fMaxSl, setFMaxSl] = useState(6.0);
   const [fBe, setFBe] = useState(2.0);
@@ -192,6 +196,7 @@ export default function App() {
     const m = st.marketData[sym];
     const pos = st.positions[sym];
     if (!m) return [];
+    const isNextSig = st.settings.exitMode === "next_signal";
     return [
       { id: "ZZ7", val: `${m.flipAtrDist.toFixed(1)}/${st.settings.revThreshMult}`, state: m.zzDir > 0 ? 1 : -1 },
       { id: "ATR", val: `${m.atrPct.toFixed(2)}%`, state: 0 },
@@ -202,9 +207,9 @@ export default function App() {
       { id: "MOM", val: m.zzDir > 0 ? "UP" : "DN", state: m.zzDir > 0 ? 1 : -1 },
       { id: "SPR", val: `${m.spreadBps.toFixed(1)}bps`, state: m.spreadBps < 10 ? 1 : -1 },
       { id: "LEV", val: `${st.settings.leverage}x`, state: 0 },
-      { id: "SL", val: pos ? pos.slPx.toFixed(3) : "ARMED", state: pos ? 1 : 0 },
-      { id: "TSL", val: `${st.settings.trailAtr}x`, state: pos?.beLocked ? 1 : 0 },
-      { id: "BE", val: pos?.beLocked ? "LOCK" : "WAIT", state: pos?.beLocked ? 1 : 0 },
+      { id: "EXIT", val: isNextSig ? "NEXT-SIG" : "TRAIL-SL", state: 1 },
+      { id: "SL", val: pos && pos.slPx > 0 ? pos.slPx.toFixed(3) : isNextSig && st.settings.emergencySlPct <= 0 ? "OFF" : "GUARD", state: pos ? 1 : 0 },
+      { id: "TF", val: st.settings.timeframe, state: 1 },
       { id: "GROQ", val: st.settings.useAi ? "ON" : "OFF", state: st.settings.useAi ? 1 : 0 },
       { id: "OKX", val: st.settings.mode.toUpperCase(), state: 1 },
       { id: "TG", val: st.settings.tgEnabled ? "ON" : "OFF", state: st.settings.tgEnabled ? 1 : 0 },
@@ -275,7 +280,7 @@ export default function App() {
           ctx.fillStyle = "#e2e8f0";
           ctx.font = "bold 11px monospace";
           ctx.textAlign = "center";
-          ctx.fillText(m ? (m.zzDir > 0 ? "BULL LEG" : "BEAR LEG") : "CLOUD 24/7", cx, cy - 6);
+          ctx.fillText(m ? (m.zzDir > 0 ? "BULL LEG" : "BEAR LEG") : "5m CLOUD", cx, cy - 6);
           ctx.fillStyle = "#19e3f5";
           ctx.font = "bold 10px monospace";
           ctx.fillText(m ? `${m.flipPct.toFixed(0)}% FLIP` : "--", cx, cy + 10);
@@ -334,6 +339,8 @@ export default function App() {
       setFLev(s.leverage);
       setFRev(s.revThreshMult);
       setFAtr(s.atrLength);
+      setFExitMode(s.exitMode || "next_signal");
+      setFEmergSl(s.emergencySlPct ?? 12.0);
       setFInitSl(s.initialSlAtr);
       setFMaxSl(s.maxHardSlPct);
       setFBe(s.breakevenAtr);
@@ -353,7 +360,7 @@ export default function App() {
           <div>OKX <span className="astra-txt">Astra</span></div>
           <span className="badge mono">{shortSym}</span>
         </div>
-        <span className="badge mono">{s?.leverage || 5}x • {s?.revThreshMult || 7}xATR</span>
+        <span className="badge mono">{s?.timeframe || "5m"} • {s?.leverage || 5}x • {s?.revThreshMult || 7}xATR</span>
       </div>
 
       <div className="substatus mono">
@@ -372,7 +379,7 @@ export default function App() {
           <div className="row">
             <div className="mono" style={{ fontSize: 12, color: "#fbbf24" }}>
               {connStatus === "unset"
-                ? "Tap 🔑 to enter your Railway Server URL (so bot runs 24/7 even when app is closed)."
+                ? "Tap 🔑 to enter your full Railway URL (https://...-853183c1....up.railway.app)."
                 : `Railway unreachable: ${connError}`}
             </div>
             <button className="btn btn-cyan" onClick={openKeysModal}>Connect</button>
@@ -405,11 +412,15 @@ export default function App() {
 
       <div className="card">
         <div className="row" style={{ fontSize: 11 }}>
-          <span className="mono" style={{ color: "var(--cyan)", fontWeight: 700 }}>ASTRA BRAIN SWARM • 24/7 CLOUD</span>
+          <span className="mono" style={{ color: "var(--cyan)", fontWeight: 700 }}>
+            {s?.exitMode === "next_signal" ? "HOLD TILL NEXT SIGNAL" : "TRAILING SL MODE"} • 24/7
+          </span>
           <span className="mono" style={{ color: "var(--teal)", fontWeight: 700 }}>${avail.toFixed(2)} AVAIL</span>
         </div>
         <div className="row" style={{ marginTop: 8 }}>
-          <div className="mono" style={{ fontSize: 12, color: "var(--muted)" }}>AGAIG {s?.revThreshMult || 7}x ATR + Groq Ready</div>
+          <div className="mono" style={{ fontSize: 12, color: "var(--muted)" }}>
+            {s?.timeframe || "5m"} • AGAIG {s?.revThreshMult || 7}x ATR
+          </div>
           <button
             className="btn btn-cyan"
             onClick={async () => {
@@ -461,7 +472,7 @@ export default function App() {
 
       <div className="card">
         <div className="row">
-          <span className="mono" style={{ fontSize: 11, color: "var(--muted)" }}>REGIME ({shortBase})</span>
+          <span className="mono" style={{ fontSize: 11, color: "var(--muted)" }}>REGIME ({shortBase} • {s?.timeframe || "5m"})</span>
           <span className="mono" style={{ fontSize: 11, color: "var(--cyan)" }}>AGAIG v3.8.1 Quant</span>
         </div>
         <div className="row" style={{ marginTop: 4 }}>
@@ -506,18 +517,18 @@ export default function App() {
         />
         <div className="row mono" style={{ fontSize: 10, color: "var(--muted)", marginTop: 4 }}>
           <span>{nodeInspect}</span>
-          <span>TF: {s?.timeframe || "15m"}</span>
+          <span>TF: {s?.timeframe || "5m"}</span>
         </div>
       </div>
 
       <div className="card">
         <div className="row">
-          <span className="mono" style={{ fontSize: 11, color: "var(--cyan)", fontWeight: 700 }}>ACTIVE POSITIONS & TRAILING STOP LOSS</span>
+          <span className="mono" style={{ fontSize: 11, color: "var(--cyan)", fontWeight: 700 }}>ACTIVE POSITIONS</span>
           <button className="btn btn-danger" onClick={() => apiCall("/api/close", "POST", { all: true })}>CLOSE ALL</button>
         </div>
         {Object.values(st?.positions || {}).length === 0 ? (
           <div style={{ marginTop: 6, color: "var(--muted)", fontSize: 12 }}>
-            No active positions. Railway is scanning 3 steady pairs 24/7...
+            No active positions. Scanning 3 steady pairs on {s?.timeframe || "5m"} 24/7...
           </div>
         ) : (
           Object.values(st!.positions).map((p) => {
@@ -541,8 +552,8 @@ export default function App() {
                   </span>
                 </div>
                 <div className="row mono" style={{ fontSize: 11, marginTop: 4, color: "var(--cyan)" }}>
-                  <span>TSL: {p.slPx.toFixed(4)}</span>
-                  <span>{p.beLocked ? "🔒 BE LOCKED" : "🛡️ HARD SL"}</span>
+                  <span>{p.slPx > 0 ? `Guard SL: ${p.slPx.toFixed(4)}` : "SL: OFF"}</span>
+                  <span>{s?.exitMode === "next_signal" ? "⏳ WAIT NEXT SIGNAL" : p.beLocked ? "🔒 BE LOCKED" : "🛡️ TSL ACTIVE"}</span>
                 </div>
               </div>
             );
@@ -578,7 +589,7 @@ export default function App() {
         <div className="modal-bg open">
           <div className="modal">
             <h3>🔑 Railway Server & API Keys</h3>
-            <div className="field"><label>Railway Server URL</label><input type="text" placeholder="https://your-bot.up.railway.app" value={fUrl} onChange={(e) => setFUrl(e.target.value)} /></div>
+            <div className="field"><label>Railway Server URL</label><input type="text" placeholder="https://okx-ai-trader-pro-production-xxxx.up.railway.app" value={fUrl} onChange={(e) => setFUrl(e.target.value)} /></div>
             <div className="field"><label>Server PIN (if ASTRA_PIN set on Railway)</label><input type="password" value={fPin} onChange={(e) => setFPin(e.target.value)} /></div>
             <div className="field">
               <label>Execution Mode (on Railway)</label>
@@ -658,13 +669,14 @@ export default function App() {
       {openModal === "settings" && (
         <div className="modal-bg open">
           <div className="modal">
-            <h3>⚙️ AGAIG 7x ATR & 5x Leverage Risk</h3>
+            <h3>⚙️ AGAIG 5m • Exit & Risk</h3>
             <div className="field"><label>3 Steady Volatile Coins</label><input type="text" value={fSyms} onChange={(e) => setFSyms(e.target.value)} /></div>
             <div className="grid2">
               <div className="field">
                 <label>Timeframe</label>
                 <select value={fTf} onChange={(e) => setFTf(e.target.value)}>
-                  <option value="5m">5m</option>
+                  <option value="1m">1m</option>
+                  <option value="5m">5m (Default)</option>
                   <option value="15m">15m</option>
                   <option value="1H">1H</option>
                 </select>
@@ -675,14 +687,30 @@ export default function App() {
               <div className="field"><label>AGAIG Reversal (x ATR)</label><input type="number" step={0.5} value={fRev} onChange={(e) => setFRev(Number(e.target.value))} /></div>
               <div className="field"><label>ATR Length</label><input type="number" value={fAtr} onChange={(e) => setFAtr(Number(e.target.value))} /></div>
             </div>
-            <div className="grid2">
-              <div className="field"><label>Initial Hard SL (x ATR)</label><input type="number" step={0.2} value={fInitSl} onChange={(e) => setFInitSl(Number(e.target.value))} /></div>
-              <div className="field"><label>Max Hard SL Cap (%)</label><input type="number" step={0.5} value={fMaxSl} onChange={(e) => setFMaxSl(Number(e.target.value))} /></div>
+            <div className="field">
+              <label>Exit Strategy</label>
+              <select value={fExitMode} onChange={(e) => setFExitMode(e.target.value as ExitMode)}>
+                <option value="next_signal">Exit Till Next Signal (Hold Till 7x ATR Flip)</option>
+                <option value="trailing_sl">ATR Trailing Stop Loss + Break-Even</option>
+              </select>
             </div>
-            <div className="grid2">
-              <div className="field"><label>Break-Even (x ATR)</label><input type="number" step={0.2} value={fBe} onChange={(e) => setFBe(Number(e.target.value))} /></div>
-              <div className="field"><label>Trailing SL (x ATR)</label><input type="number" step={0.2} value={fTrail} onChange={(e) => setFTrail(Number(e.target.value))} /></div>
-            </div>
+            {fExitMode === "next_signal" ? (
+              <div className="field">
+                <label>Emergency Crash Guard SL % (0 = Off, 12 = Safe 5x)</label>
+                <input type="number" step={1} min={0} max={18} value={fEmergSl} onChange={(e) => setFEmergSl(Number(e.target.value))} />
+              </div>
+            ) : (
+              <>
+                <div className="grid2">
+                  <div className="field"><label>Initial Hard SL (x ATR)</label><input type="number" step={0.2} value={fInitSl} onChange={(e) => setFInitSl(Number(e.target.value))} /></div>
+                  <div className="field"><label>Max Hard SL Cap (%)</label><input type="number" step={0.5} value={fMaxSl} onChange={(e) => setFMaxSl(Number(e.target.value))} /></div>
+                </div>
+                <div className="grid2">
+                  <div className="field"><label>Break-Even (x ATR)</label><input type="number" step={0.2} value={fBe} onChange={(e) => setFBe(Number(e.target.value))} /></div>
+                  <div className="field"><label>Trailing SL (x ATR)</label><input type="number" step={0.2} value={fTrail} onChange={(e) => setFTrail(Number(e.target.value))} /></div>
+                </div>
+              </>
+            )}
             <div className="field"><label>Margin Per Coin (%)</label><input type="number" min={5} max={32} value={fAlloc} onChange={(e) => setFAlloc(Number(e.target.value))} /></div>
             <div className="row" style={{ marginTop: 12 }}>
               <button className="btn" onClick={() => setOpenModal(null)}>Cancel</button>
@@ -692,6 +720,7 @@ export default function App() {
                   const symbols = fSyms.split(",").map((x) => x.trim().toUpperCase()).filter(Boolean).slice(0, 3);
                   await apiCall("/api/settings", "POST", {
                     symbols, timeframe: fTf, leverage: fLev, revThreshMult: fRev, atrLength: fAtr,
+                    exitMode: fExitMode, emergencySlPct: fEmergSl,
                     initialSlAtr: fInitSl, maxHardSlPct: fMaxSl, breakevenAtr: fBe, trailAtr: fTrail, allocPct: fAlloc,
                   });
                   setOpenModal(null);
