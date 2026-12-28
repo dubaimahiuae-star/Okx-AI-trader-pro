@@ -187,7 +187,7 @@ function sha256Bytes(bytes: Uint8Array): Uint8Array {
 
 function hmacSha256Base64(secretStr: string, msgStr: string): string {
   const enc = new TextEncoder();
-  let key = enc.encode(secretStr);
+  let key: Uint8Array = enc.encode(secretStr);
   if (key.length > 64) key = sha256Bytes(key);
   const ipad = new Uint8Array(64);
   const opad = new Uint8Array(64);
@@ -204,7 +204,7 @@ function hmacSha256Base64(secretStr: string, msgStr: string): string {
   const outer = new Uint8Array(64 + 32);
   outer.set(opad);
   outer.set(innerHash, 64);
-  const finalHash = sha256Bytes(outer);
+  const finalHash: Uint8Array = sha256Bytes(outer);
   let bin = "";
   for (let i = 0; i < finalHash.length; i++) bin += String.fromCharCode(finalHash[i]);
   return btoa(bin);
