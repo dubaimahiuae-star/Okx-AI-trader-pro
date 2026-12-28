@@ -3,9 +3,13 @@
   "private": true,
   "version": "3.8.1",
   "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
   "scripts": {
     "dev": "vite",
-    "build": "tsc && vite build"
+    "build": "tsc && vite build",
+    "start": "node server.mjs"
   },
   "dependencies": {
     "@capacitor/core": "6.2.0",
