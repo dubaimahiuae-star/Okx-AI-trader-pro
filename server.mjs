@@ -8,7 +8,7 @@ const OKX_BASE = "https://www.okx.com";
 const DATA_DIR = process.env.RAILWAY_VOLUME_MOUNT_PATH || ".";
 const STATE_FILE = path.join(DATA_DIR, "astra_state.json");
 const SERVER_PIN = (process.env.ASTRA_PIN || "").trim();
-const CONFIG_VERSION = 5;
+const CONFIG_VERSION = 6;
 
 const DEFAULT_30_COINS = [
   "BTC-USDT-SWAP", "ETH-USDT-SWAP", "SOL-USDT-SWAP", "XRP-USDT-SWAP", "DOGE-USDT-SWAP",
@@ -21,6 +21,7 @@ const DEFAULT_30_COINS = [
 
 const DEFAULT_SETTINGS = {
   mode: (process.env.TRADING_MODE || "paper").toLowerCase(),
+  strategyType: "auto_grid", // "auto_grid" | "quant_trend"
   okxKey: process.env.OKX_API_KEY || "",
   okxSecret: process.env.OKX_SECRET || "",
   okxPass: process.env.OKX_PASSWORD || "",
@@ -36,14 +37,16 @@ const DEFAULT_SETTINGS = {
   leverage: 5,
   atrLength: 14,
   minAdx: 18,
-  maxPositions: 1,       // Top #1 setup across 30 coins gets 90% margin
-  allocPct: 90,          // 90% of margin per trade
+  maxPositions: 1,
+  allocPct: 90,
+  gridBudgetPct: 65,     // Auto Grid uses 65% across levels, keeping 35% buffer @ 5x
+  gridAutoSwitchMin: 30, // Check for a better coin switch after 30 mins when flat
   minSlPct: 0.6,
-  maxSlPct: 1.5,         // Tighter 1.5% max SL cap to protect 90% margin @ 5x
+  maxSlPct: 1.5,
   slAtrMult: 2.0,
   cooldownMin: 25,
-  dailyMaxLossPct: 12.0, // Daily circuit breaker
-  fastPollMs: 10000,
+  dailyMaxLossPct: 12.0,
+  fastPollMs: 8000,
   scanIntervalMs: 30000,
 };
 
@@ -69,6 +72,8 @@ const state = {
   instruments: {},
   marketData: {},
   topSignals: [],
+  topGridCoins: [],
+  grid: null, // Active Auto-Grid object
   positions: {},
   tradeHistory: [],
   cooldownUntil: {},
@@ -87,18 +92,10 @@ function loadPersisted() {
         ? p.settings
         : {
             ...p.settings,
+            strategyType: "auto_grid",
             symbols: DEFAULT_30_COINS,
-            timeframe: "5m",
-            trendTimeframe: "15m",
-            leverage: 5,
-            minAdx: 18,
-            maxPositions: 1,
-            allocPct: 90,
-            minSlPct: 0.6,
-            maxSlPct: 1.5,
-            slAtrMult: 2.0,
-            cooldownMin: 25,
-            dailyMaxLossPct: 12.0,
+            gridBudgetPct: DEFAULT_SETTINGS.gridBudgetPct,
+            gridAutoSwitchMin: DEFAULT_SETTINGS.gridAutoSwitchMin,
           };
 
       state.settings = {
@@ -123,12 +120,13 @@ function loadPersisted() {
       state.dailyPnl = p.dailyPnl;
       state.dailyHalted = Boolean(p.dailyHalted);
     }
+    if (p.grid) state.grid = p.grid;
     if (p.positions) state.positions = p.positions;
     if (Array.isArray(p.tradeHistory)) state.tradeHistory = p.tradeHistory;
     if (p.cooldownUntil) state.cooldownUntil = p.cooldownUntil;
     if (p.lastClosedTs) state.lastClosedTs = p.lastClosedTs;
     if (typeof p.paused === "boolean") state.paused = p.paused;
-    logMsg(`Pro Quant 30-Coin Engine loaded (${state.settings.allocPct}% margin @ ${state.settings.leverage}x, maxPos=${state.settings.maxPositions}).`);
+    logMsg(`Engine loaded (${state.settings.strategyType}, ${state.settings.symbols.length} pairs).`);
   } catch (e) {
     logMsg(`State load warning: ${e.message}`, "WARN");
   }
@@ -153,6 +151,7 @@ function savePersisted() {
         paperEquity: state.paperEquity,
         peakEquity: state.peakEquity,
         maxDdPct: state.maxDdPct,
+        grid: state.grid,
         positions: state.positions,
         tradeHistory: state.tradeHistory,
         cooldownUntil: state.cooldownUntil,
@@ -210,11 +209,7 @@ async function okxPrivate(method, reqPath, bodyObj = null) {
   };
   if (s.mode === "demo") headers["x-simulated-trading"] = "1";
 
-  const res = await fetch(`${OKX_BASE}${reqPath}`, {
-    method,
-    headers,
-    body: bodyStr || undefined,
-  });
+  const res = await fetch(`${OKX_BASE}${reqPath}`, { method, headers, body: bodyStr || undefined });
   const data = await res.json();
   if (data.code !== "0") throw new Error(data.data?.[0]?.sMsg || data.msg || `OKX code ${data.code}`);
   return data.data;
@@ -226,14 +221,10 @@ async function ensureLeverage(instId) {
   try {
     if (state.posMode === "long_short_mode") {
       for (const posSide of ["long", "short"]) {
-        await okxPrivate("POST", "/api/v5/account/set-leverage", {
-          instId, lever, mgnMode: "isolated", posSide,
-        });
+        await okxPrivate("POST", "/api/v5/account/set-leverage", { instId, lever, mgnMode: "isolated", posSide });
       }
     } else {
-      await okxPrivate("POST", "/api/v5/account/set-leverage", {
-        instId, lever, mgnMode: "isolated",
-      });
+      await okxPrivate("POST", "/api/v5/account/set-leverage", { instId, lever, mgnMode: "isolated" });
     }
   } catch (e) {
     logMsg(`Set leverage ${instId}: ${e.message}`, "WARN");
@@ -261,7 +252,6 @@ async function syncServerAndInstruments() {
     if (state.settings.mode !== "paper" && state.settings.okxKey) {
       const cfg = await okxPrivate("GET", "/api/v5/account/config");
       if (cfg?.[0]?.posMode) state.posMode = cfg[0].posMode;
-      logMsg(`OKX Live Ready (${state.posMode}, ${state.settings.symbols.length} pairs).`);
     }
   } catch (e) {
     logMsg(`Sync warning: ${e.message}`, "WARN");
@@ -279,7 +269,7 @@ function formatTick(val, tickSz) {
   return Number(val).toFixed(decimals);
 }
 
-// ---------------- PURE QUANT INDICATORS (NO AGAIG) ----------------
+// ---------------- QUANT & AUTO-GRID INDICATORS ----------------
 function parseClosedCandles(raw) {
   return [...raw]
     .reverse()
@@ -355,10 +345,7 @@ function computeMACD(closes) {
   const macdLine = ema12.map((v, i) => v - ema26[i]);
   const signalLine = computeEMA(macdLine, 9);
   const hist = macdLine.map((v, i) => v - signalLine[i]);
-  return {
-    histNow: hist[hist.length - 1] || 0,
-    histPrev: hist[hist.length - 2] || 0,
-  };
+  return { histNow: hist[hist.length - 1] || 0, histPrev: hist[hist.length - 2] || 0 };
 }
 
 function computeRSI(closes, len = 14) {
@@ -378,7 +365,7 @@ function computeRSI(closes, len = 14) {
   return 100 - 100 / (1 + avgG / avgL);
 }
 
-function evaluateQuantSetup(raw5m, raw15m, tick) {
+function evaluateCoinQuantAndGrid(sym, raw5m, raw15m, tick) {
   const s = state.settings;
   const c5 = parseClosedCandles(raw5m);
   const c15 = parseClosedCandles(raw15m);
@@ -389,22 +376,21 @@ function evaluateQuantSetup(raw5m, raw15m, tick) {
   const bid = Number(tick.bidPx || lastPx);
   const spreadBps = lastPx > 0 ? ((ask - bid) / lastPx) * 10000 : 0;
 
-  // 15m Macro Regime (EMA21/EMA55 + ADX + +DI/-DI)
   const closes15 = c15.map((x) => x.c);
   const ema21_15 = computeEMA(closes15, 21);
   const ema55_15 = computeEMA(closes15, 55);
   const atrs15 = computeWilderATR(c15, s.atrLength);
   const { adx: adx15, pdi, mdi } = computeADXData(c15, 14);
   const c15Last = c15[c15.length - 1];
-
   const e21_15 = ema21_15[ema21_15.length - 1];
   const e55_15 = ema55_15[ema55_15.length - 1];
   const atr15 = atrs15[atrs15.length - 1] || c15Last.c * 0.01;
+  const atr15Pct = (atr15 / lastPx) * 100;
 
+  // --- Quant Trend Signals ---
   const bull15 = e21_15 > e55_15 && c15Last.c > e21_15 && pdi > mdi;
   const bear15 = e21_15 < e55_15 && c15Last.c < e21_15 && mdi > pdi;
 
-  // 5m Execution (EMA9/EMA21 Pullback + MACD Histogram + RSI + Volume)
   const closes5 = c5.map((x) => x.c);
   const vols5 = c5.map((x) => x.v);
   const atrs5 = computeWilderATR(c5, s.atrLength);
@@ -416,26 +402,19 @@ function evaluateQuantSetup(raw5m, raw15m, tick) {
 
   const last5 = c5[c5.length - 1];
   const prev5 = c5[c5.length - 2];
-  const e9 = ema9_5[ema9_5.length - 1];
-  const e9p = ema9_5[ema9_5.length - 2];
-  const e21 = ema21_5[ema21_5.length - 1];
-  const e21p = ema21_5[ema21_5.length - 2];
+  const e9 = ema9_5[ema9_5.length - 1], e9p = ema9_5[ema9_5.length - 2];
+  const e21 = ema21_5[ema21_5.length - 1], e21p = ema21_5[ema21_5.length - 2];
   const e55 = ema55_5[ema55_5.length - 1];
   const atr5 = atrs5[atrs5.length - 1] || last5.c * 0.004;
   const avgVol = vols5.slice(-21, -1).reduce((a, b) => a + b, 0) / 20 || 1;
   const volRatio = last5.v / avgVol;
 
-  const emaCrossUp = e9p <= e21p && e9 > e21;
-  const pullbackLong = last5.c > e9 && e9 > e21 && (prev5.l <= e21 * 1.002 || emaCrossUp);
+  const pullbackLong = last5.c > e9 && e9 > e21 && (prev5.l <= e21 * 1.002 || (e9p <= e21p && e9 > e21));
   const macdBull = histNow > histPrev && histNow > 0;
-
-  const emaCrossDn = e9p >= e21p && e9 < e21;
-  const pullbackShort = last5.c < e9 && e9 < e21 && (prev5.h >= e21 * 0.998 || emaCrossDn);
+  const pullbackShort = last5.c < e9 && e9 < e21 && (prev5.h >= e21 * 0.998 || (e9p >= e21p && e9 < e21));
   const macdBear = histNow < histPrev && histNow < 0;
 
-  let signalSide = null;
-  let score = 0;
-
+  let signalSide = null, score = 0;
   if (adx15 >= s.minAdx && spreadBps <= 8.0) {
     if (bull15 && pullbackLong && macdBull && rsi5 >= 44 && rsi5 <= 66 && volRatio >= 1.0 && last5.c > last5.o) {
       signalSide = "long";
@@ -446,8 +425,33 @@ function evaluateQuantSetup(raw5m, raw15m, tick) {
     }
   }
 
+  // --- Auto-Grid Suitability Score (Range + Oscillation + Affordability) ---
+  const win48 = c15.slice(-48);
+  const rawHi = Math.max(...win48.map((x) => x.h));
+  const rawLo = Math.min(...win48.map((x) => x.l));
+  const mid = (rawHi + rawLo) / 2;
+  let crosses = 0;
+  for (let i = 1; i < win48.length; i++) {
+    if ((win48[i - 1].c < mid && win48[i].c >= mid) || (win48[i - 1].c > mid && win48[i].c <= mid)) crosses++;
+  }
+  const inst = state.instruments[sym];
+  const eq = s.mode === "paper" ? state.paperEquity : state.liveEquity;
+  const maxNotional = eq * (s.gridBudgetPct / 100) * s.leverage;
+  const minSlotNotional = inst ? inst.minSz * inst.ctVal * lastPx : 10;
+  const maxAffordableLevels = minSlotNotional > 0 ? Math.floor(maxNotional / minSlotNotional) : 8;
+
+  let gridScore = 0;
+  // Best grid markets: ADX <= 25 (ranging, not crashing), healthy ATR% (0.30-2.5%), tight spread, >= 4 bounces, affordable minSz
+  if (adx15 <= 26 && atr15Pct >= 0.28 && atr15Pct <= 2.8 && spreadBps <= 7.0 && maxAffordableLevels >= 4) {
+    const adxBonus = Math.max(0, 26 - adx15) * 1.8;      // lower ADX = cleaner range
+    const crossBonus = Math.min(35, crosses * 4.5);     // more oscillations = more grid fills
+    const volBonus = Math.min(25, atr15Pct * 18);       // good swing amplitude
+    const sprPenalty = spreadBps * 2;
+    gridScore = Math.round(Math.max(0, Math.min(100, adxBonus + crossBonus + volBonus - sprPenalty)));
+  }
+
+  const gridSide = c15Last.c >= e55_15 ? "long" : "short";
   const safe = (v, d = 0) => (Number.isFinite(v) ? v : d);
-  const trendStrengthPct = Math.min(100, (adx15 / 40) * 100);
 
   return {
     candleTs: last5.ts,
@@ -457,6 +461,7 @@ function evaluateQuantSetup(raw5m, raw15m, tick) {
     atr: safe(atr5),
     atr15: safe(atr15),
     atrPct: safe((atr5 / last5.c) * 100),
+    atr15Pct: safe(atr15Pct),
     rsi: safe(rsi5, 50),
     adx15: safe(adx15, 20),
     pdi: safe(pdi, 20),
@@ -468,23 +473,333 @@ function evaluateQuantSetup(raw5m, raw15m, tick) {
     volRatio: safe(volRatio, 1),
     spreadBps: safe(spreadBps),
     trendBias: bull15 ? "BULL" : bear15 ? "BEAR" : "CHOP",
-    trendStrengthPct: safe(trendStrengthPct),
+    trendStrengthPct: safe(Math.min(100, (adx15 / 40) * 100)),
     signalSide,
     score,
+    gridScore,
+    gridSide,
+    rangeHi: safe(rawHi + 0.4 * atr15, lastPx * 1.03),
+    rangeLo: safe(Math.max(lastPx * 0.5, rawLo - 0.4 * atr15), lastPx * 0.97),
+    crosses,
+    maxAffordableLevels,
   };
 }
 
-// ---------------- GROQ AI ----------------
+// ---------------- AUTO-GRID ENGINE (AUTO-BUILD + EXECUTE + AUTO-SWITCH) ----------------
+async function placeOkxMarketDelta(instId, orderSide, szStr, posSideForHedge, reduceOnlyNet) {
+  const s = state.settings;
+  if (s.mode === "paper") return null;
+  const body = { instId, tdMode: "isolated", side: orderSide, ordType: "market", sz: szStr };
+  if (state.posMode === "long_short_mode") body.posSide = posSideForHedge;
+  else if (reduceOnlyNet) body.reduceOnly = true;
+  const res = await okxPrivate("POST", "/api/v5/trade/order", body);
+  const ordId = res?.[0]?.ordId;
+  if (ordId) {
+    const det = await okxPrivate("GET", `/api/v5/trade/order?instId=${instId}&ordId=${ordId}`);
+    if (det?.[0]?.avgPx && Number(det[0].avgPx) > 0) return Number(det[0].avgPx);
+  }
+  return null;
+}
+
+async function createAutoGrid(sym, md) {
+  const s = state.settings;
+  const inst = state.instruments[sym] || { ctVal: 1, lotSz: 1, minSz: 1, tickSz: 0.0001 };
+  const lastPx = md.lastPx;
+  const side = md.gridSide; // "long" | "short"
+
+  await ensureLeverage(sym);
+
+  // Auto-calculate range, step (>= 0.45% to clear OKX fees), and affordable level count
+  const lower = md.rangeLo;
+  const upper = md.rangeHi;
+  const minStep = Math.max(md.atr15 * 0.85, lastPx * 0.0045);
+  let levels = Math.round((upper - lower) / minStep);
+  levels = Math.max(4, Math.min(8, levels, md.maxAffordableLevels || 6));
+
+  const eq = s.mode === "paper" ? state.paperEquity : state.liveEquity;
+  const totalGridMargin = eq * (s.gridBudgetPct / 100);
+  const perSlotMargin = totalGridMargin / levels;
+  let slotSz = roundStep((perSlotMargin * s.leverage) / (lastPx * inst.ctVal), inst.lotSz);
+  if (slotSz < inst.minSz) slotSz = inst.minSz;
+  const slotSzStr = String(slotSz);
+
+  const stepPx = (upper - lower) / levels;
+  const stepPct = (stepPx / lastPx) * 100;
+  const slPx = side === "long" ? lower * 0.982 : upper * 1.018; // 1.8% outside range breakout protection
+
+  const gridLevels = [];
+  for (let k = 0; k < levels; k++) {
+    const buyPx = lower + k * stepPx;
+    const sellPx = buyPx + stepPx;
+    // Start active slots on the favorable side of current price so it waits for dips/bounces cleanly
+    const activeWait = side === "long" ? buyPx < lastPx : sellPx > lastPx;
+    gridLevels.push({
+      idx: k,
+      buyPx: Number(formatTick(buyPx, inst.tickSz)),
+      sellPx: Number(formatTick(sellPx, inst.tickSz)),
+      status: activeWait ? (side === "long" ? "wait_buy" : "wait_sell") : "idle_out",
+      entryFill: 0,
+    });
+  }
+
+  // Seed 1 initial starter level immediately so the grid starts working right away
+  const starterIdx = side === "long"
+    ? gridLevels.findIndex((g) => g.buyPx >= lastPx * 0.999)
+    : gridLevels.findIndex((g) => g.sellPx <= lastPx * 1.001);
+  const seedSlot = starterIdx >= 0 ? gridLevels[starterIdx] : gridLevels[Math.floor(levels / 2)];
+  let seedFill = lastPx;
+  if (s.mode !== "paper") {
+    const ordSide = side === "long" ? "buy" : "sell";
+    seedFill = (await placeOkxMarketDelta(sym, ordSide, slotSzStr, side, false)) || lastPx;
+  } else {
+    state.paperEquity -= slotSz * inst.ctVal * seedFill * 0.0005;
+  }
+  seedSlot.status = "holding";
+  seedSlot.entryFill = seedFill;
+
+  state.grid = {
+    instId: sym,
+    side,
+    lower: Number(formatTick(lower, inst.tickSz)),
+    upper: Number(formatTick(upper, inst.tickSz)),
+    slPx: Number(formatTick(slPx, inst.tickSz)),
+    stepPct: Number(stepPct.toFixed(2)),
+    levelsCount: levels,
+    slotSz,
+    slotSzStr,
+    ctVal: inst.ctVal,
+    perSlotMargin,
+    cycles: 0,
+    gridProfit: 0,
+    scoreAtStart: md.gridScore,
+    startedAt: Date.now(),
+    levels: gridLevels,
+  };
+
+  await syncExchangeStopLoss(sym, side, slotSzStr, slPx);
+  savePersisted();
+
+  logMsg(`AUTO GRID STARTED: ${sym} (${side.toUpperCase()}) | ${levels} levels [${state.grid.lower} - ${state.grid.upper}] | Step=${state.grid.stepPct}% | Score=${md.gridScore}`);
+  await sendTelegram(
+    `🕸️ <b>AUTO GRID STARTED</b> • <code>${sym}</code>\n` +
+      `Bias: <b>${side.toUpperCase()} GRID (${s.leverage}x)</b> | Score: <b>${md.gridScore}/100</b>\n` +
+      `Range: <code>${state.grid.lower}</code> ↔ <code>${state.grid.upper}</code>\n` +
+      `Levels: <b>${levels}</b> (${state.grid.stepPct}% step) | Guard SL: <code>${state.grid.slPx}</code>`
+  );
+}
+
+async function teardownGrid(exitPx, reason) {
+  const g = state.grid;
+  if (!g) return;
+  const s = state.settings;
+  const holdingSlots = g.levels.filter((l) => l.status === "holding");
+
+  if (holdingSlots.length > 0) {
+    const totalSz = roundStep(holdingSlots.length * g.slotSz, state.instruments[g.instId]?.lotSz || g.slotSz);
+    const totalSzStr = String(totalSz);
+    let actualExit = exitPx;
+    if (s.mode !== "paper" && totalSz > 0) {
+      const closeOrd = g.side === "long" ? "sell" : "buy";
+      actualExit = (await placeOkxMarketDelta(g.instId, closeOrd, totalSzStr, g.side, true)) || exitPx;
+      await cancelExchangeAlgos(g.instId);
+    }
+
+    const dir = g.side === "long" ? 1 : -1;
+    let closePnl = 0;
+    for (const sl of holdingSlots) {
+      const gross = dir * (actualExit - sl.entryFill) * g.slotSz * g.ctVal;
+      const fee = s.mode === "paper" ? g.slotSz * g.ctVal * actualExit * 0.0005 : 0;
+      closePnl += gross - fee;
+    }
+
+    if (s.mode === "paper") state.paperEquity += closePnl;
+    state.realizedPnl += closePnl;
+    state.dailyPnl += closePnl;
+    const totalGridNet = g.gridProfit + closePnl;
+    if (closePnl >= 0) state.wins++;
+    else {
+      state.losses++;
+      state.cooldownUntil[g.instId] = Date.now() + s.cooldownMin * 60 * 1000;
+    }
+
+    const avgEntry = holdingSlots.reduce((a, b) => a + b.entryFill, 0) / holdingSlots.length;
+    const totalMargin = holdingSlots.length * g.perSlotMargin;
+    state.tradeHistory.unshift({
+      id: `${Date.now()}-${g.instId}-gridclose`,
+      instId: g.instId,
+      side: g.side,
+      szStr: totalSzStr,
+      entryPx: avgEntry,
+      exitPx: actualExit,
+      pnl: closePnl,
+      roePct: totalMargin > 0 ? (closePnl / totalMargin) * 100 : 0,
+      reason: `Grid Close (${reason})`,
+      closedAt: Date.now(),
+    });
+    if (state.tradeHistory.length > 50) state.tradeHistory.length = 50;
+    logMsg(`GRID CLOSED ${g.instId} (${holdingSlots.length} units) | PnL=$${closePnl.toFixed(2)} | Total Grid=$${totalGridNet.toFixed(2)} | ${reason}`);
+  } else {
+    if (s.mode !== "paper") await cancelExchangeAlgos(g.instId);
+    logMsg(`GRID SWITCHED from ${g.instId} (0 open units) | Harvested=$${g.gridProfit.toFixed(2)} | ${reason}`);
+  }
+
+  await sendTelegram(`🔄 <b>AUTO GRID STOPPED</b> • <code>${g.instId}</code>\nReason: <b>${reason}</b>\nCycles: <b>${g.cycles}</b> | Grid Profit: <b>+$${g.gridProfit.toFixed(2)}</b>`);
+  state.grid = null;
+  savePersisted();
+}
+
+async function processActiveGrid(lastPx, md) {
+  const g = state.grid;
+  if (!g) return;
+  const s = state.settings;
+
+  // 1. Check Range Guard Stop Loss
+  const slHit = g.side === "long" ? lastPx <= g.slPx : lastPx >= g.slPx;
+  if (slHit) {
+    await teardownGrid(g.slPx, "Range Guard SL Breakout");
+    return;
+  }
+
+  // 2. Check ADX Danger Trend Breakout against the grid
+  if (md && md.adx15 >= 29 && ((g.side === "long" && md.trendBias === "BEAR") || (g.side === "short" && md.trendBias === "BULL"))) {
+    await teardownGrid(lastPx, `ADX ${md.adx15.toFixed(0)} Trend Reversal`);
+    return;
+  }
+
+  let changed = false;
+  for (const lv of g.levels) {
+    if (g.side === "long") {
+      // Reactivate idle levels if price moves below their sellPx
+      if (lv.status === "idle_out" && lastPx > lv.buyPx * 1.001) {
+        lv.status = "wait_buy";
+        changed = true;
+      }
+      // BUY dip
+      if (lv.status === "wait_buy" && lastPx <= lv.buyPx) {
+        let fill = lastPx;
+        if (s.mode !== "paper") fill = (await placeOkxMarketDelta(g.instId, "buy", g.slotSzStr, "long", false)) || lastPx;
+        else state.paperEquity -= g.slotSz * g.ctVal * fill * 0.0005;
+        lv.status = "holding";
+        lv.entryFill = fill;
+        changed = true;
+        logMsg(`GRID BUY ${g.instId} L${lv.idx + 1} @ ${fill}`);
+      }
+      // SELL bounce (Profit Harvest!)
+      else if (lv.status === "holding" && lastPx >= lv.sellPx) {
+        let exitFill = lastPx;
+        if (s.mode !== "paper") exitFill = (await placeOkxMarketDelta(g.instId, "sell", g.slotSzStr, "long", true)) || lastPx;
+        const gross = (exitFill - lv.entryFill) * g.slotSz * g.ctVal;
+        const fee = s.mode === "paper" ? g.slotSz * g.ctVal * exitFill * 0.0005 : 0;
+        const net = gross - fee;
+        if (s.mode === "paper") state.paperEquity += net;
+        state.realizedPnl += net;
+        state.dailyPnl += net;
+        g.gridProfit += net;
+        g.cycles++;
+        if (net >= 0) state.wins++; else state.losses++;
+        state.tradeHistory.unshift({
+          id: `${Date.now()}-${g.instId}-L${lv.idx}`,
+          instId: g.instId, side: "long", szStr: g.slotSzStr,
+          entryPx: lv.entryFill, exitPx: exitFill, pnl: net,
+          roePct: g.perSlotMargin > 0 ? (net / g.perSlotMargin) * 100 : 0,
+          reason: `Grid L${lv.idx + 1} Cycle #${g.cycles}`,
+          closedAt: Date.now(),
+        });
+        if (state.tradeHistory.length > 50) state.tradeHistory.length = 50;
+        lv.status = "wait_buy";
+        lv.entryFill = 0;
+        changed = true;
+        logMsg(`GRID PROFIT +$${net.toFixed(2)} on ${g.instId} L${lv.idx + 1} (Cycle #${g.cycles})`);
+        await sendTelegram(`💰 <b>GRID PROFIT</b> • <code>${g.instId}</code> L${lv.idx + 1}\nPnL: <b>+$${net.toFixed(2)}</b> (Cycle #${g.cycles})`);
+      }
+    } else {
+      // SHORT_GRID
+      if (lv.status === "idle_out" && lastPx < lv.sellPx * 0.999) {
+        lv.status = "wait_sell";
+        changed = true;
+      }
+      if (lv.status === "wait_sell" && lastPx >= lv.sellPx) {
+        let fill = lastPx;
+        if (s.mode !== "paper") fill = (await placeOkxMarketDelta(g.instId, "sell", g.slotSzStr, "short", false)) || lastPx;
+        else state.paperEquity -= g.slotSz * g.ctVal * fill * 0.0005;
+        lv.status = "holding";
+        lv.entryFill = fill;
+        changed = true;
+        logMsg(`GRID SHORT ${g.instId} L${lv.idx + 1} @ ${fill}`);
+      } else if (lv.status === "holding" && lastPx <= lv.buyPx) {
+        let exitFill = lastPx;
+        if (s.mode !== "paper") exitFill = (await placeOkxMarketDelta(g.instId, "buy", g.slotSzStr, "short", true)) || lastPx;
+        const gross = (lv.entryFill - exitFill) * g.slotSz * g.ctVal;
+        const fee = s.mode === "paper" ? g.slotSz * g.ctVal * exitFill * 0.0005 : 0;
+        const net = gross - fee;
+        if (s.mode === "paper") state.paperEquity += net;
+        state.realizedPnl += net;
+        state.dailyPnl += net;
+        g.gridProfit += net;
+        g.cycles++;
+        if (net >= 0) state.wins++; else state.losses++;
+        state.tradeHistory.unshift({
+          id: `${Date.now()}-${g.instId}-L${lv.idx}`,
+          instId: g.instId, side: "short", szStr: g.slotSzStr,
+          entryPx: lv.entryFill, exitPx: exitFill, pnl: net,
+          roePct: g.perSlotMargin > 0 ? (net / g.perSlotMargin) * 100 : 0,
+          reason: `Grid L${lv.idx + 1} Cycle #${g.cycles}`,
+          closedAt: Date.now(),
+        });
+        if (state.tradeHistory.length > 50) state.tradeHistory.length = 50;
+        lv.status = "wait_sell";
+        lv.entryFill = 0;
+        changed = true;
+        logMsg(`GRID PROFIT +$${net.toFixed(2)} on ${g.instId} L${lv.idx + 1} (Cycle #${g.cycles})`);
+        await sendTelegram(`💰 <b>GRID PROFIT</b> • <code>${g.instId}</code> L${lv.idx + 1}\nPnL: <b>+$${net.toFixed(2)}</b> (Cycle #${g.cycles})`);
+      }
+    }
+  }
+
+  // Update OKX Exchange SL size to match current holding grid units
+  if (changed && s.mode !== "paper") {
+    const holdCount = g.levels.filter((l) => l.status === "holding").length;
+    if (holdCount > 0) {
+      const totSz = String(roundStep(holdCount * g.slotSz, state.instruments[g.instId]?.lotSz || g.slotSz));
+      await syncExchangeStopLoss(g.instId, g.side, totSz, g.slPx);
+    } else {
+      await cancelExchangeAlgos(g.instId);
+    }
+  }
+
+  // 3. Auto-Switch Check when all grid inventory is flat (0 holding units)
+  const holdingNow = g.levels.filter((l) => l.status === "holding").length;
+  if (holdingNow === 0) {
+    const outProfitSide = (g.side === "long" && lastPx > g.upper * 1.003) || (g.side === "short" && lastPx < g.lower * 0.997);
+    if (outProfitSide) {
+      await teardownGrid(lastPx, "Profit Breakout Above Grid Range");
+      return;
+    }
+    const ageMin = (Date.now() - g.startedAt) / 60000;
+    const bestCoin = state.topGridCoins[0];
+    if (ageMin >= s.gridAutoSwitchMin && bestCoin && bestCoin.sym !== g.instId) {
+      const curScore = md?.gridScore || 0;
+      if (bestCoin.gridScore >= curScore + 15 || curScore < 35) {
+        await teardownGrid(lastPx, `Auto-Switch to Better Coin (${bestCoin.sym}, Score ${bestCoin.gridScore})`);
+        return;
+      }
+    }
+  }
+
+  if (changed) savePersisted();
+}
+
+// ---------------- GROQ AI & QUANT TREND EXECUTION ----------------
 async function askGroqAI(symbol, sideHint, sig) {
   const s = state.settings;
   if (!s.useAi) return { approve: true, confidence: 100, reason: "AI off; Pure Quant setup." };
   if (!s.groqKey) return { approve: true, confidence: 70, reason: "No Groq key; Pure Quant setup." };
 
   const modelName = (s.groqModel || "openai/gpt-oss-20b").trim();
-  const prompt = `Pro OKX Futures check (${symbol}, 5x isolated, 90% margin).
-Setup: ${sideHint.toUpperCase()} | Score=${sig.score}/100 | 15m Trend=${sig.trendBias} | ADX=${sig.adx15.toFixed(1)} (+DI=${sig.pdi.toFixed(1)} / -DI=${sig.mdi.toFixed(1)})
-5m Close=${sig.close} | ATR=${sig.atrPct.toFixed(2)}% | RSI=${sig.rsi.toFixed(1)} | MACD_Hist=${sig.macdHist.toFixed(6)} | Vol=${sig.volRatio.toFixed(2)}x | Spread=${sig.spreadBps.toFixed(1)}bps.
-Approve only strong, non-extended trend setups. Reply JSON: {"approve":true,"confidence":75,"reason":"max 12 words"}`;
+  const prompt = `Pro OKX Futures check (${symbol}, 5x isolated).
+Setup: ${sideHint.toUpperCase()} | Score=${sig.score}/100 | 15m Trend=${sig.trendBias} | ADX=${sig.adx15.toFixed(1)}
+Close=${sig.close} | ATR=${sig.atrPct.toFixed(2)}% | RSI=${sig.rsi.toFixed(1)} | Vol=${sig.volRatio.toFixed(2)}x | Spread=${sig.spreadBps.toFixed(1)}bps.
+Reply JSON: {"approve":true,"confidence":75,"reason":"max 12 words"}`;
 
   const reqBody = {
     model: modelName,
@@ -519,12 +834,10 @@ Approve only strong, non-extended trend setups. Reply JSON: {"approve":true,"con
       reason: String(parsed.reason || "OK"),
     };
   } catch (e) {
-    logMsg(`Groq fallback (allow): ${e.message}`, "WARN");
     return { approve: true, confidence: 65, reason: `Groq fallback: ${e.message}` };
   }
 }
 
-// ---------------- OKX STOP LOSS & 90% MARGIN EXECUTION ----------------
 async function cancelExchangeAlgos(instId, algos = null) {
   if (state.settings.mode === "paper") return;
   const list = algos || await okxPrivate("GET", `/api/v5/trade/orders-algo-pending?instType=SWAP&instId=${instId}&ordType=conditional`);
@@ -565,13 +878,8 @@ async function syncExchangeStopLoss(instId, posSide, szStr, slPrice) {
 function calcInitialSL(side, entryPx, atr15) {
   const s = state.settings;
   const rawDist = s.slAtrMult * (atr15 || entryPx * 0.01);
-  const minDist = entryPx * (s.minSlPct / 100);
-  const maxDist = entryPx * (s.maxSlPct / 100);
-  const dist = Math.min(maxDist, Math.max(minDist, rawDist));
-  return {
-    slPx: side === "long" ? entryPx - dist : entryPx + dist,
-    riskDist: dist,
-  };
+  const dist = Math.min(entryPx * (s.maxSlPct / 100), Math.max(entryPx * (s.minSlPct / 100), rawDist));
+  return { slPx: side === "long" ? entryPx - dist : entryPx + dist, riskDist: dist };
 }
 
 function getLivePortfolioStats() {
@@ -584,6 +892,18 @@ function getLivePortfolioStats() {
     const dir = pos.side === "long" ? 1 : -1;
     unrealizedPnl += dir * (curPx - pos.entryPx) * pos.sz * pos.ctVal;
     marginUsedTotal += pos.marginUsed || 0;
+  }
+
+  if (state.grid) {
+    const g = state.grid;
+    const curPx = state.marketData[g.instId]?.lastPx;
+    const dir = g.side === "long" ? 1 : -1;
+    for (const lv of g.levels) {
+      if (lv.status === "holding") {
+        if (curPx) unrealizedPnl += dir * (curPx - lv.entryFill) * g.slotSz * g.ctVal;
+        marginUsedTotal += g.perSlotMargin;
+      }
+    }
   }
 
   const isPaper = s.mode === "paper";
@@ -605,42 +925,23 @@ function getLivePortfolioStats() {
 async function openPosition(instId, side, price, atr15, reasonTag) {
   const s = state.settings;
   if (Object.keys(state.positions).length >= s.maxPositions || state.positions[instId]) return;
-
   await ensureLeverage(instId);
-
   const inst = state.instruments[instId] || { ctVal: 1, lotSz: 1, minSz: 1, tickSz: 0.0001 };
   const stats = getLivePortfolioStats();
   const eq = s.mode === "paper" ? state.paperEquity : state.liveEquity;
-  const avail = stats.availBalance;
-
-  // Use configured % (default 90%), capped safely at 95% of free available margin for OKX fees
-  const targetMargin = Math.min(avail * 0.95, eq * (s.allocPct / 100));
-  const notional = targetMargin * s.leverage;
-  let sz = roundStep(notional / (price * inst.ctVal), inst.lotSz);
-  if (sz < inst.minSz) {
-    logMsg(`Skipped ${instId}: size below OKX minSz (${inst.minSz}).`, "WARN");
-    return;
-  }
+  const targetMargin = Math.min(stats.availBalance * 0.95, eq * (s.allocPct / 100));
+  let sz = roundStep((targetMargin * s.leverage) / (price * inst.ctVal), inst.lotSz);
+  if (sz < inst.minSz) return;
   const szStr = String(sz);
 
   let fillPx = price;
   if (s.mode !== "paper") {
-    const orderBody = {
-      instId, tdMode: "isolated", side: side === "long" ? "buy" : "sell", ordType: "market", sz: szStr,
-    };
-    if (state.posMode === "long_short_mode") orderBody.posSide = side;
-    const res = await okxPrivate("POST", "/api/v5/trade/order", orderBody);
-    const ordId = res?.[0]?.ordId;
-    if (ordId) {
-      const det = await okxPrivate("GET", `/api/v5/trade/order?instId=${instId}&ordId=${ordId}`);
-      if (det?.[0]?.avgPx && Number(det[0].avgPx) > 0) fillPx = Number(det[0].avgPx);
-    }
+    fillPx = (await placeOkxMarketDelta(instId, side === "long" ? "buy" : "sell", szStr, side, false)) || price;
   } else {
     state.paperEquity -= sz * inst.ctVal * fillPx * 0.0005;
   }
 
   const { slPx, riskDist } = calcInitialSL(side, fillPx, atr15);
-
   state.positions[instId] = {
     instId, side, sz, szStr, ctVal: inst.ctVal,
     marginUsed: (sz * inst.ctVal * fillPx) / s.leverage,
@@ -650,33 +951,18 @@ async function openPosition(instId, side, price, atr15, reasonTag) {
 
   await syncExchangeStopLoss(instId, side, szStr, slPx);
   savePersisted();
-
-  const slPct = ((riskDist / fillPx) * 100).toFixed(2);
-  logMsg(`OPEN ${side.toUpperCase()} ${instId} (${s.allocPct}% Margin) sz=${szStr} @ ${fillPx} | 1R SL=${slPx.toFixed(5)} (-${slPct}%) [${reasonTag}]`);
-  await sendTelegram(
-    `🟢 <b>OPEN ${side.toUpperCase()}</b> • <code>${instId}</code>\n` +
-      `Mode: <b>${s.mode.toUpperCase()} (${s.leverage}x Isolated • ${s.allocPct}% Margin)</b>\n` +
-      `Entry: <code>${fillPx}</code> | Size: <code>${szStr}</code>\n` +
-      `1R Hard SL: <code>${slPx.toFixed(5)}</code> (-${slPct}%)\n` +
-      `Setup: ${reasonTag}`
-  );
+  logMsg(`OPEN ${side.toUpperCase()} ${instId} sz=${szStr} @ ${fillPx} | 1R SL=${slPx.toFixed(5)}`);
+  await sendTelegram(`🟢 <b>OPEN ${side.toUpperCase()}</b> • <code>${instId}</code>\nEntry: <code>${fillPx}</code> | SL: <code>${slPx.toFixed(5)}</code>\n${reasonTag}`);
 }
 
 async function closePosition(instId, exitPx, reason) {
   const pos = state.positions[instId];
   if (!pos) return;
   const s = state.settings;
-
   if (s.mode !== "paper") {
-    const closeBody = {
-      instId, tdMode: "isolated", side: pos.side === "long" ? "sell" : "buy", ordType: "market", sz: pos.szStr,
-    };
-    if (state.posMode === "long_short_mode") closeBody.posSide = pos.side;
-    else closeBody.reduceOnly = true;
-    await okxPrivate("POST", "/api/v5/trade/order", closeBody);
+    await placeOkxMarketDelta(instId, pos.side === "long" ? "sell" : "buy", pos.szStr, pos.side, true);
     await cancelExchangeAlgos(instId);
   }
-
   const dir = pos.side === "long" ? 1 : -1;
   const grossPnl = dir * (exitPx - pos.entryPx) * pos.sz * pos.ctVal;
   const exitFee = s.mode === "paper" ? pos.sz * pos.ctVal * exitPx * 0.0005 : 0;
@@ -686,41 +972,19 @@ async function closePosition(instId, exitPx, reason) {
   if (s.mode === "paper") state.paperEquity += pnl;
   state.realizedPnl += pnl;
   state.dailyPnl += pnl;
-  if (pnl >= 0) {
-    state.wins++;
-  } else {
-    state.losses++;
-    state.cooldownUntil[instId] = Date.now() + s.cooldownMin * 60 * 1000;
-  }
-
-  const eqNow = s.mode === "paper" ? state.paperEquity : state.liveEquity;
-  if (eqNow > 0 && state.dailyPnl <= -(eqNow * (s.dailyMaxLossPct / 100))) {
-    state.dailyHalted = true;
-    logMsg(`DAILY LOSS LIMIT (-${s.dailyMaxLossPct}%) HIT! Pausing new entries until next UTC day.`, "WARN");
-    await sendTelegram(`🚨 <b>Daily Loss Guard Triggered (-${s.dailyMaxLossPct}%)</b>\nNew entries paused until tomorrow UTC.`);
-  }
+  if (pnl >= 0) state.wins++;
+  else { state.losses++; state.cooldownUntil[instId] = Date.now() + s.cooldownMin * 60 * 1000; }
 
   state.tradeHistory.unshift({
-    id: `${Date.now()}-${instId}`,
-    instId, side: pos.side, szStr: pos.szStr,
-    entryPx: pos.entryPx, exitPx, pnl, roePct, reason,
-    openedAt: pos.openedAt || Date.now(), closedAt: Date.now(),
+    id: `${Date.now()}-${instId}`, instId, side: pos.side, szStr: pos.szStr,
+    entryPx: pos.entryPx, exitPx, pnl, roePct, reason, closedAt: Date.now(),
   });
   if (state.tradeHistory.length > 50) state.tradeHistory.length = 50;
-
   delete state.positions[instId];
-  getLivePortfolioStats();
   savePersisted();
-
-  logMsg(`CLOSE ${pos.side.toUpperCase()} ${instId} @ ${exitPx} | PnL=$${pnl.toFixed(2)} (${roePct.toFixed(1)}%) | ${reason}`);
-  await sendTelegram(
-    `${pnl >= 0 ? "✅" : "🛑"} <b>CLOSE ${pos.side.toUpperCase()}</b> • <code>${instId}</code>\n` +
-      `Reason: <b>${reason}</b>\nEntry: <code>${pos.entryPx}</code> → Exit: <code>${exitPx}</code>\n` +
-      `PnL: <b>${pnl >= 0 ? "+" : ""}$${pnl.toFixed(2)} (${roePct >= 0 ? "+" : ""}${roePct.toFixed(1)}% ROE)</b>`
-  );
+  await sendTelegram(`${pnl >= 0 ? "✅" : "🛑"} <b>CLOSE ${pos.side.toUpperCase()}</b> • <code>${instId}</code>\nPnL: <b>${pnl >= 0 ? "+" : ""}$${pnl.toFixed(2)}</b> (${reason})`);
 }
 
-// ---------------- 2-STEP R-MULTIPLE TRAILING STOP ----------------
 async function managePositionStops(instId, markPx) {
   const pos = state.positions[instId];
   if (!pos) return false;
@@ -731,78 +995,54 @@ async function managePositionStops(instId, markPx) {
   if (s.mode === "paper" && pos.slPx > 0) {
     const hit = pos.side === "long" ? markPx <= pos.slPx : markPx >= pos.slPx;
     if (hit) {
-      const reason = prevStep === 2 ? "Step 2 Big-Profit Trail" : prevStep === 1 ? "Step 1 Profit Lock" : "1R Hard Stop Loss";
-      await closePosition(instId, pos.slPx, reason);
+      await closePosition(instId, pos.slPx, prevStep === 2 ? "Step 2 Trail" : prevStep === 1 ? "Step 1 Lock" : "1R Hard SL");
       return true;
     }
   }
-
   const curGainR = pos.side === "long" ? (markPx - pos.entryPx) / R : (pos.entryPx - markPx) / R;
-  if (curGainR >= 3.5) {
-    await closePosition(instId, markPx, "Take Profit (+3.5R Target)");
-    return true;
-  }
+  if (curGainR >= 3.5) { await closePosition(instId, markPx, "Take Profit (+3.5R)"); return true; }
 
   let slUpdated = false;
-  let steppedTo = 0;
-
   if (pos.side === "long") {
     if (markPx > pos.highPx) pos.highPx = markPx;
     const peakR = (pos.highPx - pos.entryPx) / R;
-
     if (peakR >= 2.2) {
-      if (prevStep < 2) { pos.stepLevel = 2; pos.beLocked = true; steppedTo = 2; }
+      pos.stepLevel = 2; pos.beLocked = true;
       const cand = Math.max(pos.entryPx + 1.2 * R, pos.highPx - 0.8 * R);
       if (cand > pos.slPx) { pos.slPx = cand; slUpdated = true; }
     } else if (peakR >= 1.2) {
-      if (prevStep < 1) { pos.stepLevel = 1; pos.beLocked = true; steppedTo = 1; }
+      pos.stepLevel = 1; pos.beLocked = true;
       const cand = pos.entryPx + 0.25 * R;
       if (cand > pos.slPx) { pos.slPx = cand; slUpdated = true; }
     }
   } else {
     if (markPx < pos.lowPx) pos.lowPx = markPx;
     const peakR = (pos.entryPx - pos.lowPx) / R;
-
     if (peakR >= 2.2) {
-      if (prevStep < 2) { pos.stepLevel = 2; pos.beLocked = true; steppedTo = 2; }
+      pos.stepLevel = 2; pos.beLocked = true;
       const cand = Math.min(pos.entryPx - 1.2 * R, pos.lowPx + 0.8 * R);
       if (cand < pos.slPx) { pos.slPx = cand; slUpdated = true; }
     } else if (peakR >= 1.2) {
-      if (prevStep < 1) { pos.stepLevel = 1; pos.beLocked = true; steppedTo = 1; }
+      pos.stepLevel = 1; pos.beLocked = true;
       const cand = pos.entryPx - 0.25 * R;
       if (cand < pos.slPx) { pos.slPx = cand; slUpdated = true; }
     }
   }
-
-  if (slUpdated) {
-    await syncExchangeStopLoss(instId, pos.side, pos.szStr, pos.slPx);
-    savePersisted();
-    if (steppedTo === 1) {
-      logMsg(`Step 1 (+0.25R) locked on ${instId} → SL ${pos.slPx.toFixed(5)}`);
-      await sendTelegram(`🔒 <b>Step 1 Profit Lock (+0.25R)</b> • <code>${instId}</code> • SL → <code>${pos.slPx.toFixed(5)}</code>`);
-    } else if (steppedTo === 2) {
-      logMsg(`Step 2 (+1.2R trail) active on ${instId} → SL ${pos.slPx.toFixed(5)}`);
-      await sendTelegram(`🚀 <b>Step 2 Big-Profit Trail (+1.2R)</b> • <code>${instId}</code> • SL → <code>${pos.slPx.toFixed(5)}</code>`);
-    }
-  }
+  if (slUpdated) { await syncExchangeStopLoss(instId, pos.side, pos.szStr, pos.slPx); savePersisted(); }
   return false;
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let scanning = false;
 
-async function fastAndProCycle() {
+async function mainCycle() {
   if (state.paused || scanning) return;
   scanning = true;
   const s = state.settings;
   state.scans++;
 
   const today = new Date().toISOString().slice(0, 10);
-  if (today !== state.dailyDate) {
-    state.dailyDate = today;
-    state.dailyPnl = 0;
-    state.dailyHalted = false;
-  }
+  if (today !== state.dailyDate) { state.dailyDate = today; state.dailyPnl = 0; state.dailyHalted = false; }
 
   try {
     const allTickers = await okxPublic("/api/v5/market/tickers?instType=SWAP");
@@ -814,60 +1054,28 @@ async function fastAndProCycle() {
       const det = bal?.[0]?.details?.find((d) => d.ccy === "USDT") || {};
       state.liveEquity = Number(det.eq || bal?.[0]?.totalEq || state.liveEquity);
       state.liveAvail = Number(det.availEq || det.cashBal || state.liveEquity);
-
-      const okxPos = await okxPrivate("GET", "/api/v5/account/positions?instType=SWAP");
-      const liveIds = new Set();
-      for (const p of okxPos) {
-        const szNum = Math.abs(Number(p.pos || 0));
-        if (szNum <= 0) continue;
-        liveIds.add(p.instId);
-        if (!state.positions[p.instId]) {
-          const entry = Number(p.avgPx || 0);
-          const side = p.posSide === "short" || (p.posSide === "net" && Number(p.pos) < 0) ? "short" : "long";
-          const inst = state.instruments[p.instId] || { ctVal: 1 };
-          const { slPx, riskDist } = calcInitialSL(side, entry, entry * 0.01);
-          state.positions[p.instId] = {
-            instId: p.instId, side, sz: szNum, szStr: String(szNum), ctVal: inst.ctVal,
-            marginUsed: (szNum * inst.ctVal * entry) / s.leverage,
-            entryPx: entry, riskDist, highPx: entry, lowPx: entry,
-            slPx, beLocked: false, stepLevel: 0, openedAt: Date.now(),
-          };
-          await syncExchangeStopLoss(p.instId, side, String(szNum), slPx);
-        }
-      }
-      for (const trackedId of Object.keys(state.positions)) {
-        if (!liveIds.has(trackedId)) {
-          const p = state.positions[trackedId];
-          const estExit = Number(tickMap[trackedId]?.last || p.slPx || p.entryPx);
-          const dir = p.side === "long" ? 1 : -1;
-          const pnl = dir * (estExit - p.entryPx) * p.sz * p.ctVal;
-          const roePct = p.marginUsed > 0 ? (pnl / p.marginUsed) * 100 : 0;
-          if (pnl >= 0) state.wins++; else { state.losses++; state.cooldownUntil[trackedId] = Date.now() + s.cooldownMin * 60 * 1000; }
-          state.realizedPnl += pnl;
-          state.dailyPnl += pnl;
-          state.tradeHistory.unshift({
-            id: `${Date.now()}-${trackedId}`, instId: trackedId, side: p.side, szStr: p.szStr,
-            entryPx: p.entryPx, exitPx: estExit, pnl, roePct,
-            reason: "Closed on OKX (Exchange SL)", openedAt: p.openedAt || Date.now(), closedAt: Date.now(),
-          });
-          if (state.tradeHistory.length > 50) state.tradeHistory.length = 50;
-          delete state.positions[trackedId];
-        }
-      }
     }
 
+    // Fast tick check on Active Grid + Open Quant Positions
+    if (state.grid && tickMap[state.grid.instId]) {
+      const gPx = Number(tickMap[state.grid.instId].last);
+      if (state.marketData[state.grid.instId]) state.marketData[state.grid.instId].lastPx = gPx;
+      await processActiveGrid(gPx, state.marketData[state.grid.instId]);
+    }
     for (const sym of Object.keys(state.positions)) {
-      const tk = tickMap[sym];
-      if (!tk) continue;
-      const lastPx = Number(tk.last);
-      if (state.marketData[sym]) state.marketData[sym].lastPx = lastPx;
-      await managePositionStops(sym, lastPx);
+      if (tickMap[sym]) {
+        const px = Number(tickMap[sym].last);
+        if (state.marketData[sym]) state.marketData[sym].lastPx = px;
+        await managePositionStops(sym, px);
+      }
     }
 
+    // Full 30-Coin Scan every 30s
     const now = Date.now();
     if (now - state.lastFullScanAt >= s.scanIntervalMs) {
       state.lastFullScanAt = now;
-      const candidates = [];
+      const trendCands = [];
+      const gridCands = [];
 
       for (let i = 0; i < s.symbols.length; i += 5) {
         const batch = s.symbols.slice(i, i + 5);
@@ -880,30 +1088,12 @@ async function fastAndProCycle() {
                 okxPublic(`/api/v5/market/candles?instId=${sym}&bar=${s.timeframe}&limit=120`),
                 okxPublic(`/api/v5/market/candles?instId=${sym}&bar=${s.trendTimeframe}&limit=120`),
               ]);
-              const sig = evaluateQuantSetup(raw5m, raw15m, tk);
+              const sig = evaluateCoinQuantAndGrid(sym, raw5m, raw15m, tk);
               state.marketData[sym] = sig;
 
-              const pos = state.positions[sym];
-              if (pos) {
-                const R = pos.riskDist || pos.entryPx * 0.01;
-                const gainR = pos.side === "long" ? (sig.close - pos.entryPx) / R : (pos.entryPx - sig.close) / R;
-                if (gainR >= 2.0) {
-                  const exhaustL = pos.side === "long" && sig.rsi >= 78 && sig.close < sig.open;
-                  const exhaustS = pos.side === "short" && sig.rsi <= 22 && sig.close > sig.open;
-                  if (exhaustL || exhaustS) {
-                    await closePosition(sym, sig.lastPx, "RSI Exhaustion Profit Lock");
-                    return;
-                  }
-                }
-                if ((pos.side === "long" && sig.trendBias === "BEAR") || (pos.side === "short" && sig.trendBias === "BULL")) {
-                  await closePosition(sym, sig.lastPx, "15m Trend Reversal Exit");
-                  return;
-                }
-              }
-
-              if (sig.signalSide && !state.positions[sym]) {
-                const cd = state.cooldownUntil[sym] || 0;
-                if (now >= cd) candidates.push({ sym, sig });
+              if (now >= (state.cooldownUntil[sym] || 0)) {
+                if (sig.gridScore > 0) gridCands.push({ sym, sig });
+                if (sig.signalSide && !state.positions[sym]) trendCands.push({ sym, sig });
               }
             } catch {}
           })
@@ -911,29 +1101,31 @@ async function fastAndProCycle() {
         if (i + 5 < s.symbols.length) await sleep(150);
       }
 
-      candidates.sort((a, b) => b.sig.score - a.sig.score);
-      state.topSignals = candidates.slice(0, 6).map((c) => ({
+      gridCands.sort((a, b) => b.sig.gridScore - a.sig.gridScore);
+      trendCands.sort((a, b) => b.sig.score - a.sig.score);
+
+      state.topGridCoins = gridCands.slice(0, 6).map((c) => ({
+        sym: c.sym, side: c.sig.gridSide, gridScore: c.sig.gridScore, adx: c.sig.adx15, crosses: c.sig.crosses, atrPct: c.sig.atr15Pct,
+      }));
+      state.topSignals = trendCands.slice(0, 6).map((c) => ({
         sym: c.sym, side: c.sig.signalSide, score: c.sig.score, adx: c.sig.adx15, rsi: c.sig.rsi,
       }));
 
-      if (!state.dailyHalted && candidates.length > 0 && Object.keys(state.positions).length < s.maxPositions) {
-        for (const cand of candidates) {
+      // Launch Auto-Grid if strategyType === "auto_grid" and no grid active
+      if (!state.dailyHalted && s.strategyType === "auto_grid" && !state.grid && gridCands.length > 0) {
+        const best = gridCands[0];
+        await createAutoGrid(best.sym, best.sig);
+      }
+
+      // Launch Quant Trend if strategyType === "quant_trend"
+      if (!state.dailyHalted && s.strategyType === "quant_trend" && trendCands.length > 0 && Object.keys(state.positions).length < s.maxPositions) {
+        for (const cand of trendCands) {
           if (Object.keys(state.positions).length >= s.maxPositions) break;
-          const prevCandle = state.lastClosedTs[cand.sym] || 0;
-          if (cand.sig.candleTs <= prevCandle) continue;
+          if (cand.sig.candleTs <= (state.lastClosedTs[cand.sym] || 0)) continue;
           state.lastClosedTs[cand.sym] = cand.sig.candleTs;
-
           const ai = await askGroqAI(cand.sym, cand.sig.signalSide, cand.sig);
-          logMsg(`SCAN PICK ${cand.sym} ${cand.sig.signalSide.toUpperCase()} (Score ${cand.sig.score}, ADX ${cand.sig.adx15.toFixed(0)}) | Groq: ${ai.approve} (${ai.confidence}%)`);
           if (!ai.approve) continue;
-
-          await openPosition(
-            cand.sym,
-            cand.sig.signalSide,
-            cand.sig.lastPx,
-            cand.sig.atr15,
-            `Quant Score ${cand.sig.score} (ADX ${cand.sig.adx15.toFixed(0)})`
-          );
+          await openPosition(cand.sym, cand.sig.signalSide, cand.sig.lastPx, cand.sig.atr15, `Quant Score ${cand.sig.score}`);
         }
       }
     }
@@ -955,6 +1147,7 @@ function sanitizeState() {
   return {
     settings: {
       mode: s.mode,
+      strategyType: s.strategyType,
       hasOkxKey: Boolean(s.okxKey && s.okxSecret && s.okxPass),
       hasGroqKey: Boolean(s.groqKey),
       groqModel: s.groqModel,
@@ -962,13 +1155,11 @@ function sanitizeState() {
       tgEnabled: s.tgEnabled,
       hasTg: Boolean(s.tgToken && s.tgChatId),
       symbols: s.symbols,
-      timeframe: s.timeframe,
-      trendTimeframe: s.trendTimeframe,
       leverage: s.leverage,
       minAdx: s.minAdx,
       maxPositions: s.maxPositions,
       allocPct: s.allocPct,
-      minSlPct: s.minSlPct,
+      gridBudgetPct: s.gridBudgetPct,
       maxSlPct: s.maxSlPct,
       dailyMaxLossPct: s.dailyMaxLossPct,
     },
@@ -988,6 +1179,8 @@ function sanitizeState() {
     maxDdPct: state.maxDdPct,
     marketData: state.marketData,
     topSignals: state.topSignals,
+    topGridCoins: state.topGridCoins,
+    grid: state.grid,
     positions: state.positions,
     tradeHistory: state.tradeHistory,
     logs: state.logs,
@@ -1040,6 +1233,23 @@ const server = http.createServer(async (req, res) => {
         savePersisted();
         return sendJson(res, 200, { ok: true, state: sanitizeState() });
       }
+      if (urlPath === "/api/strategy") {
+        if (body.strategyType === "auto_grid" || body.strategyType === "quant_trend") {
+          state.settings.strategyType = body.strategyType;
+          savePersisted();
+          logMsg(`Switched strategy mode to ${body.strategyType.toUpperCase()}`);
+        }
+        return sendJson(res, 200, { ok: true, state: sanitizeState() });
+      }
+      if (urlPath === "/api/grid-switch") {
+        if (state.grid) {
+          const px = state.marketData[state.grid.instId]?.lastPx || state.grid.lower;
+          await teardownGrid(px, "Manual Coin Switch");
+        }
+        state.lastFullScanAt = 0;
+        await mainCycle();
+        return sendJson(res, 200, { ok: true, state: sanitizeState() });
+      }
       if (urlPath === "/api/keys") {
         const s = state.settings;
         if (body.mode) s.mode = body.mode;
@@ -1059,16 +1269,17 @@ const server = http.createServer(async (req, res) => {
         if (body.tgToken) s.tgToken = body.tgToken.trim();
         if (body.tgChatId) s.tgChatId = body.tgChatId.trim();
         savePersisted();
-        if (body.test) await sendTelegram("✅ <b>OKX Astra Pro Quant (30 Coins • 90% Margin)</b>\nTelegram live!");
+        if (body.test) await sendTelegram("✅ <b>OKX Astra Auto-Grid Bot</b>\nTelegram connected!");
         return sendJson(res, 200, { ok: true, state: sanitizeState() });
       }
       if (urlPath === "/api/settings") {
         const s = state.settings;
-        if (Array.isArray(body.symbols) && body.symbols.length) s.symbols = body.symbols.slice(0, 35);
+        if (body.strategyType) s.strategyType = body.strategyType;
         if (body.leverage) s.leverage = Math.max(1, Math.min(20, Number(body.leverage)));
+        if (body.gridBudgetPct) s.gridBudgetPct = Math.max(20, Math.min(90, Number(body.gridBudgetPct)));
         if (body.allocPct) s.allocPct = Math.max(5, Math.min(95, Number(body.allocPct)));
-        if (body.minAdx) s.minAdx = Math.max(10, Math.min(35, Number(body.minAdx)));
         if (body.maxPositions) s.maxPositions = Math.max(1, Math.min(5, Number(body.maxPositions)));
+        if (body.minAdx) s.minAdx = Math.max(10, Math.min(35, Number(body.minAdx)));
         if (body.maxSlPct) s.maxSlPct = Math.max(0.8, Math.min(6.0, Number(body.maxSlPct)));
         if (body.dailyMaxLossPct) s.dailyMaxLossPct = Math.max(2.0, Math.min(30.0, Number(body.dailyMaxLossPct)));
         savePersisted();
@@ -1077,15 +1288,15 @@ const server = http.createServer(async (req, res) => {
       if (urlPath === "/api/reset-paper" && state.settings.mode === "paper") {
         state.paperEquity = 1000; state.peakEquity = 1000; state.maxDdPct = 0;
         state.realizedPnl = 0; state.dailyPnl = 0; state.dailyHalted = false;
-        state.wins = 0; state.losses = 0; state.positions = {}; state.tradeHistory = []; state.cooldownUntil = {};
+        state.wins = 0; state.losses = 0; state.grid = null; state.positions = {}; state.tradeHistory = []; state.cooldownUntil = {};
         savePersisted();
-        logMsg("Paper wallet & stats reset to $1000.00.");
+        logMsg("Paper wallet & grid reset to $1000.00.");
         return sendJson(res, 200, { ok: true, state: sanitizeState() });
       }
       if (urlPath === "/api/scan") {
         const sym = body.symbol || "BTC-USDT-SWAP";
         const m = state.marketData[sym];
-        if (!m) return sendJson(res, 400, { ok: false, error: "30-coin scanner warming up (wait 15s)" });
+        if (!m) return sendJson(res, 400, { ok: false, error: "Scanner warming up (wait 15s)" });
         const ai = await askGroqAI(sym, m.signalSide || m.trendBias, m);
         return sendJson(res, 200, { ok: true, ai });
       }
@@ -1098,6 +1309,7 @@ const server = http.createServer(async (req, res) => {
       }
       if (urlPath === "/api/close") {
         if (body.all) {
+          if (state.grid) await teardownGrid(state.marketData[state.grid.instId]?.lastPx || state.grid.lower, "Close All");
           for (const sym of Object.keys(state.positions)) await closePosition(sym, state.marketData[sym]?.lastPx || state.positions[sym].entryPx, "Close All");
         } else if (body.symbol && state.positions[body.symbol]) {
           await closePosition(body.symbol, state.marketData[body.symbol]?.lastPx || state.positions[body.symbol].entryPx, "Manual Close");
@@ -1121,7 +1333,7 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(200, { "Content-Type": ext === ".js" ? "application/javascript" : ext === ".css" ? "text/css" : "text/html" });
     return fs.createReadStream(target).pipe(res);
   }
-  sendJson(res, 200, { ok: true, service: "OKX Astra Pro Quant 30-Coin Engine", scans: state.scans });
+  sendJson(res, 200, { ok: true, service: "OKX Astra Auto-Grid & Quant Engine", scans: state.scans });
 });
 
 loadPersisted();
@@ -1129,7 +1341,7 @@ loadPersisted();
 server.listen(PORT, "0.0.0.0", () => {
   logMsg(`Railway 24/7 Server listening on port ${PORT}`);
   syncServerAndInstruments().then(() => {
-    fastAndProCycle();
-    setInterval(fastAndProCycle, state.settings.fastPollMs);
+    mainCycle();
+    setInterval(mainCycle, state.settings.fastPollMs);
   });
 });
