@@ -8,6 +8,7 @@ const OKX_BASE = "https://www.okx.com";
 const DATA_DIR = process.env.RAILWAY_VOLUME_MOUNT_PATH || ".";
 const STATE_FILE = path.join(DATA_DIR, "astra_state.json");
 const SERVER_PIN = (process.env.ASTRA_PIN || "").trim();
+const CONFIG_VERSION = 2;
 
 const DEFAULT_SETTINGS = {
   mode: (process.env.TRADING_MODE || "paper").toLowerCase(),
@@ -23,19 +24,20 @@ const DEFAULT_SETTINGS = {
   symbols: ["SOL-USDT-SWAP", "DOGE-USDT-SWAP", "SUI-USDT-SWAP"],
   timeframe: "5m",
   leverage: 5,
-  revThreshMult: 7.0,
+  revThreshMult: 4.0,     // Sweet-spot for 5m volatile coins (vs 7.0 which stalls)
   atrLength: 14,
-  exitMode: "next_signal", // "next_signal" | "trailing_sl"
-  emergencySlPct: 12.0,    // used in next_signal mode (0 = off)
-  initialSlAtr: 3.0,
+  exitMode: "smart_hybrid", // "smart_hybrid" | "next_signal" | "trailing_sl"
+  emergencySlPct: 10.0,
+  initialSlAtr: 4.5,
   maxHardSlPct: 6.0,
-  breakevenAtr: 2.0,
-  trailAtr: 3.5,
+  breakevenAtr: 2.5,
+  trailAtr: 3.0,
   allocPct: 28,
   pollMs: 10000,
 };
 
 const state = {
+  configVersion: CONFIG_VERSION,
   settings: { ...DEFAULT_SETTINGS },
   paused: false,
   startTime: Date.now(),
@@ -63,15 +65,28 @@ function loadPersisted() {
     if (!fs.existsSync(STATE_FILE)) return;
     const p = JSON.parse(fs.readFileSync(STATE_FILE, "utf8"));
     if (p.settings) {
+      const migrated = p.configVersion === CONFIG_VERSION
+        ? p.settings
+        : {
+            ...p.settings,
+            timeframe: "5m",
+            revThreshMult: DEFAULT_SETTINGS.revThreshMult,
+            exitMode: DEFAULT_SETTINGS.exitMode,
+            initialSlAtr: DEFAULT_SETTINGS.initialSlAtr,
+            maxHardSlPct: DEFAULT_SETTINGS.maxHardSlPct,
+            breakevenAtr: DEFAULT_SETTINGS.breakevenAtr,
+            trailAtr: DEFAULT_SETTINGS.trailAtr,
+          };
+
       state.settings = {
         ...DEFAULT_SETTINGS,
-        ...p.settings,
-        okxKey: p.settings.okxKey || DEFAULT_SETTINGS.okxKey,
-        okxSecret: p.settings.okxSecret || DEFAULT_SETTINGS.okxSecret,
-        okxPass: p.settings.okxPass || DEFAULT_SETTINGS.okxPass,
-        groqKey: p.settings.groqKey || DEFAULT_SETTINGS.groqKey,
-        tgToken: p.settings.tgToken || DEFAULT_SETTINGS.tgToken,
-        tgChatId: p.settings.tgChatId || DEFAULT_SETTINGS.tgChatId,
+        ...migrated,
+        okxKey: migrated.okxKey || DEFAULT_SETTINGS.okxKey,
+        okxSecret: migrated.okxSecret || DEFAULT_SETTINGS.okxSecret,
+        okxPass: migrated.okxPass || DEFAULT_SETTINGS.okxPass,
+        groqKey: migrated.groqKey || DEFAULT_SETTINGS.groqKey,
+        tgToken: migrated.tgToken || DEFAULT_SETTINGS.tgToken,
+        tgChatId: migrated.tgChatId || DEFAULT_SETTINGS.tgChatId,
       };
     }
     if (typeof p.scans === "number") state.scans = p.scans;
@@ -84,7 +99,7 @@ function loadPersisted() {
     if (p.positions) state.positions = p.positions;
     if (p.lastClosedTs) state.lastClosedTs = p.lastClosedTs;
     if (typeof p.paused === "boolean") state.paused = p.paused;
-    logMsg(`Loaded state (${state.scans} scans, TF=${state.settings.timeframe}, Exit=${state.settings.exitMode}).`);
+    logMsg(`Loaded state (${state.scans} scans, TF=${state.settings.timeframe}, Rev=${state.settings.revThreshMult}x, Exit=${state.settings.exitMode}).`);
   } catch (e) {
     logMsg(`State load warning: ${e.message}`, "WARN");
   }
@@ -96,6 +111,7 @@ function savePersisted() {
     fs.writeFileSync(
       tmp,
       JSON.stringify({
+        configVersion: CONFIG_VERSION,
         settings: state.settings,
         paused: state.paused,
         scans: state.scans,
@@ -221,7 +237,7 @@ function formatTick(val, tickSz) {
   return Number(val).toFixed(decimals);
 }
 
-// ---------------- AGAIG v3.8.1 (Wilder ATR + 7x ZigZag) ----------------
+// ---------------- AGAIG v3.8.1 (Wilder ATR + ZigZag) ----------------
 function computeWilderATR(candles, length = 14) {
   const n = candles.length;
   const tr = new Array(n).fill(0);
@@ -267,7 +283,7 @@ function computeRSI(closes, len = 14) {
   return 100 - 100 / (1 + avgG / avgL);
 }
 
-function evaluateAGAIG(rawCandles, atrLen = 14, revMult = 7.0) {
+function evaluateAGAIG(rawCandles, atrLen = 14, revMult = 4.0) {
   const closed = [...rawCandles]
     .reverse()
     .map((c) => ({
@@ -331,11 +347,11 @@ function evaluateAGAIG(rawCandles, atrLen = 14, revMult = 7.0) {
 // ---------------- GROQ AI & EXCHANGE STOP LOSS ----------------
 async function askGroqAI(symbol, sideHint, sig) {
   const s = state.settings;
-  if (!s.useAi) return { approve: true, confidence: 100, reason: "AI disabled; pure AGAIG 7x ATR." };
+  if (!s.useAi) return { approve: true, confidence: 100, reason: `AI off; pure AGAIG ${s.revThreshMult}x ATR.` };
   if (!s.groqKey) return { approve: true, confidence: 65, reason: "No Groq key; AGAIG rule active." };
 
   const prompt = `Evaluate ${symbol} (${s.timeframe}, ${s.leverage}x isolated) ${sideHint} outlook.
-AGAIG 7x ATR ZigZag: dir=${sig.zzDir > 0 ? "UP-LEG" : "DOWN-LEG"}, flipProgress=${sig.flipAtrDist.toFixed(2)}/${s.revThreshMult} ATR.
+AGAIG ${s.revThreshMult}x ATR ZigZag: dir=${sig.zzDir > 0 ? "UP-LEG" : "DOWN-LEG"}, flipProgress=${sig.flipAtrDist.toFixed(2)}/${s.revThreshMult} ATR.
 Close=${sig.close}, ATR=${sig.atrPct.toFixed(2)}%, RSI=${sig.rsi.toFixed(1)}, EMA21=${sig.ema21.toFixed(4)}, EMA55=${sig.ema55.toFixed(4)}, Vol=${sig.volRatio.toFixed(2)}x.
 Reply strictly in JSON: {"approve":true|false,"confidence":0-100,"reason":"max 14 words"}`;
 
@@ -416,6 +432,34 @@ function calcInitialSL(side, fillPx, atr) {
   return side === "long" ? fillPx - dist : fillPx + dist;
 }
 
+function getLivePortfolioStats() {
+  const s = state.settings;
+  let unrealizedPnl = 0;
+  let marginUsedTotal = 0;
+
+  for (const pos of Object.values(state.positions)) {
+    const curPx = state.marketData[pos.instId]?.lastPx || pos.entryPx;
+    const dir = pos.side === "long" ? 1 : -1;
+    unrealizedPnl += dir * (curPx - pos.entryPx) * pos.sz * pos.ctVal;
+    marginUsedTotal += pos.marginUsed || 0;
+  }
+
+  const isPaper = s.mode === "paper";
+  const totalEquity = isPaper ? state.paperEquity + unrealizedPnl : state.liveEquity;
+  const availBalance = isPaper ? Math.max(0, state.paperEquity - marginUsedTotal) : state.liveAvail;
+  const totalPnl = isPaper ? totalEquity - 1000 : state.realizedPnl + unrealizedPnl;
+  const baseEquity = isPaper ? 1000 : Math.max(1, totalEquity - totalPnl);
+  const totalPnlPct = (totalPnl / baseEquity) * 100;
+
+  if (totalEquity > state.peakEquity) state.peakEquity = totalEquity;
+  if (state.peakEquity > 0) {
+    const dd = ((totalEquity - state.peakEquity) / state.peakEquity) * 100;
+    if (dd < state.maxDdPct) state.maxDdPct = dd;
+  }
+
+  return { unrealizedPnl, totalEquity, availBalance, totalPnl, totalPnlPct };
+}
+
 async function openPosition(instId, side, price, atr, reasonTag) {
   const s = state.settings;
   if (Object.keys(state.positions).length >= 3 && !state.positions[instId]) {
@@ -442,6 +486,9 @@ async function openPosition(instId, side, price, atr, reasonTag) {
       const det = await okxPrivate("GET", `/api/v5/trade/order?instId=${instId}&ordId=${ordId}`);
       if (det?.[0]?.avgPx && Number(det[0].avgPx) > 0) fillPx = Number(det[0].avgPx);
     }
+  } else {
+    // Realistic 0.05% OKX taker fee deduction on entry
+    state.paperEquity -= sz * inst.ctVal * fillPx * 0.0005;
   }
 
   const initSl = calcInitialSL(side, fillPx, atr);
@@ -464,8 +511,7 @@ async function openPosition(instId, side, price, atr, reasonTag) {
     `🟢 <b>OPEN ${side.toUpperCase()}</b> • <code>${instId}</code> (${s.timeframe})\n` +
       `Mode: <b>${s.mode.toUpperCase()} (${s.leverage}x Isolated)</b>\n` +
       `Entry: <code>${fillPx.toFixed(4)}</code> | Size: <code>${szStr}</code>\n` +
-      `Exit Rule: <b>${s.exitMode === "next_signal" ? "Hold Till Next Signal" : "Trailing SL"}</b>\n` +
-      `Guard SL: <code>${slDesc}</code>\nTrigger: ${reasonTag}`
+      `SL: <code>${slDesc}</code>\nTrigger: ${reasonTag}`
   );
 }
 
@@ -485,19 +531,17 @@ async function closePosition(instId, exitPx, reason) {
   }
 
   const dir = pos.side === "long" ? 1 : -1;
-  const pnl = dir * (exitPx - pos.entryPx) * pos.sz * pos.ctVal;
+  const grossPnl = dir * (exitPx - pos.entryPx) * pos.sz * pos.ctVal;
+  const exitFee = s.mode === "paper" ? pos.sz * pos.ctVal * exitPx * 0.0005 : 0;
+  const pnl = grossPnl - exitFee;
   const roePct = pos.marginUsed > 0 ? (pnl / pos.marginUsed) * 100 : 0;
 
   if (s.mode === "paper") state.paperEquity += pnl;
   state.realizedPnl += pnl;
   if (pnl >= 0) state.wins++; else state.losses++;
 
-  const eq = s.mode === "paper" ? state.paperEquity : state.liveEquity;
-  if (eq > state.peakEquity) state.peakEquity = eq;
-  const dd = ((eq - state.peakEquity) / state.peakEquity) * 100;
-  if (dd < state.maxDdPct) state.maxDdPct = dd;
-
   delete state.positions[instId];
+  getLivePortfolioStats();
   savePersisted();
 
   logMsg(`CLOSE ${pos.side.toUpperCase()} ${instId} @ ${exitPx.toFixed(4)} | PnL=$${pnl.toFixed(2)} (${roePct.toFixed(1)}%) | ${reason}`);
@@ -514,7 +558,6 @@ async function managePositionStops(instId, markPx, atr) {
   const s = state.settings;
   const useAtr = atr > 0 ? atr : pos.atr;
 
-  // Check emergency/trailing SL hit in Paper mode
   if (s.mode === "paper" && pos.slPx > 0) {
     const hit = pos.side === "long" ? markPx <= pos.slPx : markPx >= pos.slPx;
     if (hit) {
@@ -531,33 +574,37 @@ async function managePositionStops(instId, markPx, atr) {
     }
   }
 
-  // In "next_signal" mode: do NOT tighten Break-Even or Trailing Stop Loss!
-  // Hold the trade until the next 7x ATR opposite signal comes.
   if (s.exitMode === "next_signal") return;
 
   let slUpdated = false, justLockedBe = false;
+  const trailArmAtr = s.exitMode === "smart_hybrid" ? Math.max(s.breakevenAtr, 3.0) : 0;
+
   if (pos.side === "long") {
     if (markPx > pos.highPx) pos.highPx = markPx;
     if (!pos.beLocked && pos.highPx >= pos.entryPx + s.breakevenAtr * useAtr) {
-      const bePx = pos.entryPx * 1.0015;
+      const bePx = pos.entryPx * 1.002; // covers round-trip fees
       if (bePx > pos.slPx) { pos.slPx = bePx; pos.beLocked = true; slUpdated = true; justLockedBe = true; }
     }
-    const trailPx = pos.highPx - s.trailAtr * useAtr;
-    if (trailPx > pos.slPx) { pos.slPx = trailPx; slUpdated = true; }
+    if (pos.highPx >= pos.entryPx + trailArmAtr * useAtr) {
+      const trailPx = pos.highPx - s.trailAtr * useAtr;
+      if (trailPx > pos.slPx) { pos.slPx = trailPx; slUpdated = true; }
+    }
   } else {
     if (markPx < pos.lowPx) pos.lowPx = markPx;
     if (!pos.beLocked && pos.lowPx <= pos.entryPx - s.breakevenAtr * useAtr) {
-      const bePx = pos.entryPx * 0.9985;
+      const bePx = pos.entryPx * 0.998;
       if (bePx < pos.slPx) { pos.slPx = bePx; pos.beLocked = true; slUpdated = true; justLockedBe = true; }
     }
-    const trailPx = pos.lowPx + s.trailAtr * useAtr;
-    if (trailPx < pos.slPx) { pos.slPx = trailPx; slUpdated = true; }
+    if (pos.lowPx <= pos.entryPx - trailArmAtr * useAtr) {
+      const trailPx = pos.lowPx + s.trailAtr * useAtr;
+      if (trailPx < pos.slPx) { pos.slPx = trailPx; slUpdated = true; }
+    }
   }
 
   if (slUpdated) {
     await syncExchangeStopLoss(instId, pos.side, pos.szStr, pos.slPx);
     savePersisted();
-    logMsg(`TSL tightened ${instId} (${pos.side}) → ${pos.slPx.toFixed(4)} ${justLockedBe ? "[BE LOCKED]" : ""}`);
+    logMsg(`SL tightened ${instId} (${pos.side}) → ${pos.slPx.toFixed(4)} ${justLockedBe ? "[BE LOCKED]" : ""}`);
     if (justLockedBe) await sendTelegram(`🔒 <b>Break-Even Locked</b> on <code>${instId}</code> • SL → <code>${pos.slPx.toFixed(4)}</code>`);
   }
 }
@@ -608,7 +655,7 @@ async function scanCycle() {
     for (const sym of s.symbols) {
       try {
         const [candles, tickers] = await Promise.all([
-          okxPublic(`/api/v5/market/candles?instId=${sym}&bar=${s.timeframe}&limit=200`),
+          okxPublic(`/api/v5/market/candles?instId=${sym}&bar=${s.timeframe}&limit=300`),
           okxPublic(`/api/v5/market/ticker?instId=${sym}`),
         ]);
         const tick = tickers[0];
@@ -630,10 +677,9 @@ async function scanCycle() {
         const targetSide = sig.zzSwBull ? "long" : "short";
         logMsg(`SIGNAL (${s.timeframe}): ${sym} AGAIG ${s.revThreshMult}x ATR ${targetSide.toUpperCase()} @ ${lastPx.toFixed(4)}`);
 
-        // Exit current opposite trade when next signal arrives
         if (state.positions[sym]) {
           if (state.positions[sym].side === targetSide) continue;
-          await closePosition(sym, lastPx, `Next AGAIG ${s.revThreshMult}x ATR Signal`);
+          await closePosition(sym, lastPx, `AGAIG ${s.revThreshMult}x ATR Flip`);
         }
 
         const ai = await askGroqAI(sym, targetSide, sig);
@@ -645,6 +691,8 @@ async function scanCycle() {
         logMsg(`${sym} error: ${symErr.message}`, "ERR");
       }
     }
+
+    getLivePortfolioStats();
     state.lastScanError = "";
     savePersisted();
   } catch (e) {
@@ -655,9 +703,9 @@ async function scanCycle() {
   }
 }
 
-// ---------------- HTTP API SERVER ----------------
 function sanitizeState() {
   const s = state.settings;
+  const stats = getLivePortfolioStats();
   return {
     settings: {
       mode: s.mode,
@@ -687,9 +735,11 @@ function sanitizeState() {
     wins: state.wins,
     losses: state.losses,
     realizedPnl: state.realizedPnl,
-    paperEquity: state.paperEquity,
-    liveEquity: state.liveEquity,
-    liveAvail: state.liveAvail,
+    unrealizedPnl: stats.unrealizedPnl,
+    totalEquity: stats.totalEquity,
+    availBalance: stats.availBalance,
+    totalPnl: stats.totalPnl,
+    totalPnlPct: stats.totalPnlPct,
     maxDdPct: state.maxDdPct,
     posMode: state.posMode,
     marketData: state.marketData,
@@ -790,6 +840,19 @@ const server = http.createServer(async (req, res) => {
         savePersisted();
         await syncServerAndInstruments();
         await scanCycle();
+        return sendJson(res, 200, { ok: true, state: sanitizeState() });
+      }
+
+      if (urlPath === "/api/reset-paper" && state.settings.mode === "paper") {
+        state.paperEquity = 1000;
+        state.peakEquity = 1000;
+        state.maxDdPct = 0;
+        state.realizedPnl = 0;
+        state.wins = 0;
+        state.losses = 0;
+        state.positions = {};
+        savePersisted();
+        logMsg("Paper wallet & stats reset to $1000.00.");
         return sendJson(res, 200, { ok: true, state: sanitizeState() });
       }
 
