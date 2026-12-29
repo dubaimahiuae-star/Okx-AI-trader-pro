@@ -35,6 +35,19 @@ interface PositionTrack {
   beLocked: boolean;
 }
 
+interface TradeHistoryItem {
+  id: string;
+  instId: string;
+  side: Side;
+  szStr: string;
+  entryPx: number;
+  exitPx: number;
+  pnl: number;
+  roePct: number;
+  reason: string;
+  closedAt: number;
+}
+
 interface ServerState {
   settings: {
     mode: TradeMode;
@@ -74,6 +87,7 @@ interface ServerState {
   maxDdPct: number;
   marketData: Record<string, MarketSnapshot>;
   positions: Record<string, PositionTrack>;
+  tradeHistory?: TradeHistoryItem[];
   logs: string[];
   lastScanError: string;
 }
@@ -128,6 +142,7 @@ body{margin:0;padding:env(safe-area-inset-top) 10px calc(18px + env(safe-area-in
 canvas#swarmCanvas{width:100%;height:250px;display:block;border-radius:12px}
 .pos-card{background:rgba(15,23,42,.85);border:1px solid var(--border);border-radius:11px;padding:10px;margin-top:8px}
 .tag-long{color:var(--teal);font-weight:800}.tag-short{color:var(--red);font-weight:800}
+.hist-list{max-height:210px;overflow-y:auto;margin-top:6px}
 .log-box{max-height:170px;overflow-y:auto;font-size:11px;line-height:1.45;background:#04070d;border:1px solid var(--border);border-radius:10px;padding:8px;color:#94a3b8;white-space:pre-wrap}
 .modal-bg{position:fixed;inset:0;background:rgba(2,6,14,.82);backdrop-filter:blur(4px);display:flex;align-items:center;justify-content:center;padding:14px;z-index:50}
 .modal{width:100%;max-width:440px;max-height:88vh;overflow-y:auto;background:#0b1220;border:1px solid #233554;border-radius:16px;padding:16px}
@@ -412,6 +427,7 @@ function AstraDashboard() {
   const neut = Math.max(0, 16 - bulls - bears);
   const symList = Array.isArray(s?.symbols) && s.symbols.length ? s.symbols : ["SOL-USDT-SWAP", "DOGE-USDT-SWAP", "SUI-USDT-SWAP"];
   const posList = Object.values(st?.positions || {});
+  const histList = Array.isArray(st?.tradeHistory) ? st!.tradeHistory! : [];
 
   function openKeysModal() {
     setFUrl(serverUrl);
@@ -660,6 +676,48 @@ function AstraDashboard() {
               </div>
             );
           })
+        )}
+      </div>
+
+      {/* FINISHED TRADE HISTORY */}
+      <div className="card">
+        <div className="row">
+          <span className="mono" style={{ fontSize: 11, color: "var(--cyan)", fontWeight: 700 }}>
+            FINISHED TRADE HISTORY ({histList.length})
+          </span>
+          <span className="mono" style={{ fontSize: 11, color: "var(--muted)" }}>
+            {st?.wins || 0}W / {st?.losses || 0}L
+          </span>
+        </div>
+        {histList.length === 0 ? (
+          <div style={{ marginTop: 6, color: "var(--muted)", fontSize: 12 }}>
+            No finished trades yet. Closed trades appear here with P&L and exit reason.
+          </div>
+        ) : (
+          <div className="hist-list">
+            {histList.map((h) => (
+              <div key={h.id} className="pos-card">
+                <div className="row">
+                  <span>
+                    <b className={h.side === "long" ? "tag-long" : "tag-short"}>{(h.side || "long").toUpperCase()}</b>{" "}
+                    <b>{h.instId}</b>
+                  </span>
+                  <span className={`mono ${Number(h.pnl) >= 0 ? "pos-green" : "neg-red"}`} style={{ fontWeight: 800 }}>
+                    {Number(h.pnl) >= 0 ? "+" : ""}${n(h.pnl, 2)} ({Number(h.roePct) >= 0 ? "+" : ""}{n(h.roePct, 1)}%)
+                  </span>
+                </div>
+                <div className="row mono" style={{ fontSize: 11, marginTop: 4, color: "#cbd5e1" }}>
+                  <span>{n(h.entryPx, 4)} → {n(h.exitPx, 4)}</span>
+                  <span style={{ color: "var(--muted)" }}>
+                    {h.closedAt ? new Date(h.closedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : ""}
+                  </span>
+                </div>
+                <div className="mono" style={{ fontSize: 10.5, marginTop: 3, color: "var(--cyan)" }}>
+                  {h.reason}
+                </div>
+              </div>
+            ))}
+          </div>
         )}
       </div>
 
