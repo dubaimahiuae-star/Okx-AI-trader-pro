@@ -8,7 +8,7 @@ const OKX_BASE = "https://www.okx.com";
 const DATA_DIR = process.env.RAILWAY_VOLUME_MOUNT_PATH || ".";
 const STATE_FILE = path.join(DATA_DIR, "astra_state.json");
 const SERVER_PIN = (process.env.ASTRA_PIN || "").trim();
-const CONFIG_VERSION = 2;
+const CONFIG_VERSION = 3;
 
 const DEFAULT_SETTINGS = {
   mode: (process.env.TRADING_MODE || "paper").toLowerCase(),
@@ -26,12 +26,18 @@ const DEFAULT_SETTINGS = {
   leverage: 5,
   revThreshMult: 4.0,
   atrLength: 14,
-  exitMode: "smart_hybrid",
+  exitMode: "smart_hybrid", // "smart_hybrid" (2-Step TSL + Momentum Exit) | "next_signal" | "trailing_sl"
   emergencySlPct: 10.0,
   initialSlAtr: 4.5,
   maxHardSlPct: 6.0,
-  breakevenAtr: 2.5,
-  trailAtr: 3.0,
+  step1TriggerAtr: 3.5,
+  step1FloorAtr: 1.5,
+  step1TrailAtr: 2.2,
+  step2TriggerAtr: 6.5,
+  step2FloorAtr: 4.2,
+  step2TrailAtr: 1.2,
+  breakevenAtr: 3.5,
+  trailAtr: 2.2,
   allocPct: 28,
   pollMs: 10000,
 };
@@ -70,13 +76,15 @@ function loadPersisted() {
         ? p.settings
         : {
             ...p.settings,
-            timeframe: "5m",
-            revThreshMult: DEFAULT_SETTINGS.revThreshMult,
-            exitMode: DEFAULT_SETTINGS.exitMode,
-            initialSlAtr: DEFAULT_SETTINGS.initialSlAtr,
-            maxHardSlPct: DEFAULT_SETTINGS.maxHardSlPct,
-            breakevenAtr: DEFAULT_SETTINGS.breakevenAtr,
-            trailAtr: DEFAULT_SETTINGS.trailAtr,
+            timeframe: p.settings.timeframe || "5m",
+            revThreshMult: p.settings.revThreshMult || 4.0,
+            exitMode: "smart_hybrid",
+            step1TriggerAtr: DEFAULT_SETTINGS.step1TriggerAtr,
+            step1FloorAtr: DEFAULT_SETTINGS.step1FloorAtr,
+            step1TrailAtr: DEFAULT_SETTINGS.step1TrailAtr,
+            step2TriggerAtr: DEFAULT_SETTINGS.step2TriggerAtr,
+            step2FloorAtr: DEFAULT_SETTINGS.step2FloorAtr,
+            step2TrailAtr: DEFAULT_SETTINGS.step2TrailAtr,
           };
 
       state.settings = {
@@ -101,7 +109,7 @@ function loadPersisted() {
     if (Array.isArray(p.tradeHistory)) state.tradeHistory = p.tradeHistory;
     if (p.lastClosedTs) state.lastClosedTs = p.lastClosedTs;
     if (typeof p.paused === "boolean") state.paused = p.paused;
-    logMsg(`Loaded state (${state.scans} scans, ${state.tradeHistory.length} closed trades).`);
+    logMsg(`Loaded state (${state.scans} scans, 2-Step TSL active).`);
   } catch (e) {
     logMsg(`State load warning: ${e.message}`, "WARN");
   }
@@ -340,6 +348,7 @@ function evaluateAGAIG(rawCandles, atrLen = 14, revMult = 4.0) {
 
   return {
     candleTs: last.ts,
+    open: safe(last.o),
     close: safe(last.c),
     atr: safe(atr),
     atrPct: safe((atr / last.c) * 100),
@@ -390,9 +399,7 @@ Reply strictly in JSON: {"approve":true,"confidence":75,"reason":"max 14 words"}
       body: JSON.stringify(reqBody),
     });
     const json = await res.json();
-    if (!res.ok || json.error) {
-      throw new Error(json?.error?.message || `HTTP ${res.status}`);
-    }
+    if (!res.ok || json.error) throw new Error(json?.error?.message || `HTTP ${res.status}`);
     let txt = (json.choices?.[0]?.message?.content || "").trim();
     if (!txt) throw new Error("Empty model response content");
     txt = txt.replace(/^```json/i, "").replace(/^```/, "").replace(/```$/, "").trim();
@@ -520,7 +527,7 @@ async function openPosition(instId, side, price, atr, reasonTag) {
     instId, side, sz, szStr, ctVal: inst.ctVal,
     marginUsed: (sz * inst.ctVal * fillPx) / s.leverage,
     entryPx: fillPx, atr, highPx: fillPx, lowPx: fillPx,
-    slPx: initSl, beLocked: false, openedAt: Date.now(),
+    slPx: initSl, beLocked: false, stepLevel: 0, openedAt: Date.now(),
   };
 
   if (initSl > 0) await syncExchangeStopLoss(instId, side, szStr, initSl);
@@ -528,7 +535,7 @@ async function openPosition(instId, side, price, atr, reasonTag) {
 
   const slDesc = initSl > 0
     ? `${initSl.toFixed(4)} (-${((Math.abs(fillPx - initSl) / fillPx) * 100).toFixed(1)}%)`
-    : "NONE (Exit Till Next Signal)";
+    : "NONE";
   logMsg(`OPEN ${side.toUpperCase()} ${instId} sz=${szStr} @ ${fillPx.toFixed(4)} | SL=${slDesc}`);
   await sendTelegram(
     `🟢 <b>OPEN ${side.toUpperCase()}</b> • <code>${instId}</code> (${s.timeframe})\n` +
@@ -590,50 +597,86 @@ async function closePosition(instId, exitPx, reason) {
   );
 }
 
+// ---------------- 2-STEP TRAILING STOP LOSS ----------------
 async function managePositionStops(instId, markPx, atr) {
   const pos = state.positions[instId];
-  if (!pos) return;
+  if (!pos) return false;
   const s = state.settings;
   const useAtr = atr > 0 ? atr : pos.atr;
+  const prevStep = pos.stepLevel || 0;
 
   if (s.mode === "paper" && pos.slPx > 0) {
     const hit = pos.side === "long" ? markPx <= pos.slPx : markPx >= pos.slPx;
     if (hit) {
-      await closePosition(
-        instId,
-        pos.slPx,
+      const reason =
         s.exitMode === "next_signal"
           ? "Emergency Crash Guard SL"
-          : pos.beLocked
-          ? "Trailing Stop Loss Hit"
-          : "Hard Stop Loss Hit"
-      );
-      return;
+          : prevStep === 2
+          ? "Step 2 Trailing Stop Hit"
+          : prevStep === 1
+          ? "Step 1 Profit Trail Hit"
+          : "Hard Stop Loss Hit";
+      await closePosition(instId, pos.slPx, reason);
+      return true;
     }
   }
 
-  if (s.exitMode === "next_signal") return;
+  if (s.exitMode === "next_signal") return false;
 
-  let slUpdated = false, justLockedBe = false;
-  const trailArmAtr = s.exitMode === "smart_hybrid" ? Math.max(s.breakevenAtr, 3.0) : 0;
+  let slUpdated = false;
+  let steppedTo = 0;
 
-  if (pos.side === "long") {
-    if (markPx > pos.highPx) pos.highPx = markPx;
-    if (!pos.beLocked && pos.highPx >= pos.entryPx + s.breakevenAtr * useAtr) {
-      const bePx = pos.entryPx * 1.002;
-      if (bePx > pos.slPx) { pos.slPx = bePx; pos.beLocked = true; slUpdated = true; justLockedBe = true; }
-    }
-    if (pos.highPx >= pos.entryPx + trailArmAtr * useAtr) {
-      const trailPx = pos.highPx - s.trailAtr * useAtr;
-      if (trailPx > pos.slPx) { pos.slPx = trailPx; slUpdated = true; }
+  if (s.exitMode === "smart_hybrid") {
+    const s1Trig = s.step1TriggerAtr ?? 3.5;
+    const s1Floor = s.step1FloorAtr ?? 1.5;
+    const s1Trail = s.step1TrailAtr ?? 2.2;
+    const s2Trig = s.step2TriggerAtr ?? 6.5;
+    const s2Floor = s.step2FloorAtr ?? 4.2;
+    const s2Trail = s.step2TrailAtr ?? 1.2;
+
+    if (pos.side === "long") {
+      if (markPx > pos.highPx) pos.highPx = markPx;
+      const peakGainAtr = useAtr > 0 ? (pos.highPx - pos.entryPx) / useAtr : 0;
+
+      if (peakGainAtr >= s2Trig) {
+        if ((pos.stepLevel || 0) < 2) { pos.stepLevel = 2; pos.beLocked = true; steppedTo = 2; }
+        const cand = Math.max(pos.entryPx + s2Floor * useAtr, pos.highPx - s2Trail * useAtr);
+        if (cand > pos.slPx) { pos.slPx = cand; slUpdated = true; }
+      } else if (peakGainAtr >= s1Trig) {
+        if ((pos.stepLevel || 0) < 1) { pos.stepLevel = 1; pos.beLocked = true; steppedTo = 1; }
+        const cand = Math.max(pos.entryPx + s1Floor * useAtr, pos.highPx - s1Trail * useAtr);
+        if (cand > pos.slPx) { pos.slPx = cand; slUpdated = true; }
+      }
+    } else {
+      if (markPx < pos.lowPx) pos.lowPx = markPx;
+      const peakGainAtr = useAtr > 0 ? (pos.entryPx - pos.lowPx) / useAtr : 0;
+
+      if (peakGainAtr >= s2Trig) {
+        if ((pos.stepLevel || 0) < 2) { pos.stepLevel = 2; pos.beLocked = true; steppedTo = 2; }
+        const cand = Math.min(pos.entryPx - s2Floor * useAtr, pos.lowPx + s2Trail * useAtr);
+        if (cand < pos.slPx) { pos.slPx = cand; slUpdated = true; }
+      } else if (peakGainAtr >= s1Trig) {
+        if ((pos.stepLevel || 0) < 1) { pos.stepLevel = 1; pos.beLocked = true; steppedTo = 1; }
+        const cand = Math.min(pos.entryPx - s1Floor * useAtr, pos.lowPx + s1Trail * useAtr);
+        if (cand < pos.slPx) { pos.slPx = cand; slUpdated = true; }
+      }
     }
   } else {
-    if (markPx < pos.lowPx) pos.lowPx = markPx;
-    if (!pos.beLocked && pos.lowPx <= pos.entryPx - s.breakevenAtr * useAtr) {
-      const bePx = pos.entryPx * 0.998;
-      if (bePx < pos.slPx) { pos.slPx = bePx; pos.beLocked = true; slUpdated = true; justLockedBe = true; }
-    }
-    if (pos.lowPx <= pos.entryPx - trailArmAtr * useAtr) {
+    // Classic single-step ATR Trailing SL
+    if (pos.side === "long") {
+      if (markPx > pos.highPx) pos.highPx = markPx;
+      if (!pos.beLocked && pos.highPx >= pos.entryPx + s.breakevenAtr * useAtr) {
+        const bePx = pos.entryPx * 1.002;
+        if (bePx > pos.slPx) { pos.slPx = bePx; pos.beLocked = true; slUpdated = true; steppedTo = 1; }
+      }
+      const trailPx = pos.highPx - s.trailAtr * useAtr;
+      if (trailPx > pos.slPx) { pos.slPx = trailPx; slUpdated = true; }
+    } else {
+      if (markPx < pos.lowPx) pos.lowPx = markPx;
+      if (!pos.beLocked && pos.lowPx <= pos.entryPx - s.breakevenAtr * useAtr) {
+        const bePx = pos.entryPx * 0.998;
+        if (bePx < pos.slPx) { pos.slPx = bePx; pos.beLocked = true; slUpdated = true; steppedTo = 1; }
+      }
       const trailPx = pos.lowPx + s.trailAtr * useAtr;
       if (trailPx < pos.slPx) { pos.slPx = trailPx; slUpdated = true; }
     }
@@ -642,9 +685,15 @@ async function managePositionStops(instId, markPx, atr) {
   if (slUpdated) {
     await syncExchangeStopLoss(instId, pos.side, pos.szStr, pos.slPx);
     savePersisted();
-    logMsg(`SL tightened ${instId} (${pos.side}) → ${pos.slPx.toFixed(4)} ${justLockedBe ? "[BE LOCKED]" : ""}`);
-    if (justLockedBe) await sendTelegram(`🔒 <b>Break-Even Locked</b> on <code>${instId}</code> • SL → <code>${pos.slPx.toFixed(4)}</code>`);
+    const tag = steppedTo === 2 ? "[STEP 2 BIG TRAIL]" : steppedTo === 1 ? "[STEP 1 PROFIT LOCK]" : "";
+    logMsg(`2-Step SL ${instId} (${pos.side}) → ${pos.slPx.toFixed(4)} ${tag}`);
+    if (steppedTo === 1) {
+      await sendTelegram(`🔒 <b>Step 1 Profit Lock</b> on <code>${instId}</code> • SL → <code>${pos.slPx.toFixed(4)}</code>`);
+    } else if (steppedTo === 2) {
+      await sendTelegram(`🚀 <b>Step 2 Big-Profit Trail</b> on <code>${instId}</code> • SL → <code>${pos.slPx.toFixed(4)}</code>`);
+    }
   }
+  return false;
 }
 
 let scanning = false;
@@ -677,7 +726,7 @@ async function scanCycle() {
             instId: p.instId, side, sz: szNum, szStr: String(szNum), ctVal: inst.ctVal,
             marginUsed: (szNum * inst.ctVal * entry) / s.leverage,
             entryPx: entry, atr: atrEst, highPx: entry, lowPx: entry,
-            slPx, beLocked: false, openedAt: Date.now(),
+            slPx, beLocked: false, stepLevel: 0, openedAt: Date.now(),
           };
           if (slPx > 0) await syncExchangeStopLoss(p.instId, side, String(szNum), slPx);
         }
@@ -726,11 +775,28 @@ async function scanCycle() {
         const sig = evaluateAGAIG(candles, s.atrLength, s.revThreshMult);
         state.marketData[sym] = { ...sig, lastPx, spreadBps };
 
-        if (state.positions[sym]) await managePositionStops(sym, lastPx, sig.atr);
+        if (state.positions[sym]) {
+          const closedByStop = await managePositionStops(sym, lastPx, sig.atr);
+          if (closedByStop) continue;
+        }
 
         const prevTs = state.lastClosedTs[sym] || 0;
         if (sig.candleTs <= prevTs) continue;
         state.lastClosedTs[sym] = sig.candleTs;
+
+        // Dynamic Momentum-Exhaustion Profit Exit on closed 5m bar (for moves that don't hit Step 2)
+        if (state.positions[sym] && s.exitMode === "smart_hybrid" && sig.atr > 0) {
+          const pos = state.positions[sym];
+          const curGainAtr = pos.side === "long"
+            ? (sig.close - pos.entryPx) / sig.atr
+            : (pos.entryPx - sig.close) / sig.atr;
+          const longExhaust = pos.side === "long" && curGainAtr >= 2.5 && sig.rsi >= 74 && sig.close < sig.open;
+          const shortExhaust = pos.side === "short" && curGainAtr >= 2.5 && sig.rsi <= 26 && sig.close > sig.open;
+          if (longExhaust || shortExhaust) {
+            await closePosition(sym, lastPx, "RSI Exhaustion Profit Lock");
+            continue;
+          }
+        }
 
         if (!sig.zzSwBull && !sig.zzSwBear) continue;
         const targetSide = sig.zzSwBull ? "long" : "short";
@@ -879,7 +945,7 @@ const server = http.createServer(async (req, res) => {
         if (body.tgToken) s.tgToken = body.tgToken.trim();
         if (body.tgChatId) s.tgChatId = body.tgChatId.trim();
         savePersisted();
-        if (body.test) await sendTelegram("✅ <b>OKX Astra AGAIG v3.8.1</b>\n5m Railway Telegram connected!");
+        if (body.test) await sendTelegram("✅ <b>OKX Astra AGAIG v3.8.1</b>\n2-Step Trailing SL active!");
         return sendJson(res, 200, { ok: true, state: sanitizeState() });
       }
 
@@ -969,7 +1035,7 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(200, { "Content-Type": mime });
     return fs.createReadStream(target).pipe(res);
   }
-  sendJson(res, 200, { ok: true, service: "OKX Astra AGAIG 5m Railway Engine", scans: state.scans });
+  sendJson(res, 200, { ok: true, service: "OKX Astra AGAIG 5m 2-Step TSL Engine", scans: state.scans });
 });
 
 loadPersisted();
