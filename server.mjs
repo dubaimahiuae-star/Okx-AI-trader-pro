@@ -24,9 +24,9 @@ const DEFAULT_SETTINGS = {
   symbols: ["SOL-USDT-SWAP", "DOGE-USDT-SWAP", "SUI-USDT-SWAP"],
   timeframe: "5m",
   leverage: 5,
-  revThreshMult: 4.0,     // Sweet-spot for 5m volatile coins (vs 7.0 which stalls)
+  revThreshMult: 4.0,
   atrLength: 14,
-  exitMode: "smart_hybrid", // "smart_hybrid" | "next_signal" | "trailing_sl"
+  exitMode: "smart_hybrid",
   emergencySlPct: 10.0,
   initialSlAtr: 4.5,
   maxHardSlPct: 6.0,
@@ -55,6 +55,7 @@ const state = {
   instruments: {},
   marketData: {},
   positions: {},
+  tradeHistory: [],
   lastClosedTs: {},
   logs: [],
   lastScanError: "",
@@ -97,9 +98,10 @@ function loadPersisted() {
     if (typeof p.peakEquity === "number") state.peakEquity = p.peakEquity;
     if (typeof p.maxDdPct === "number") state.maxDdPct = p.maxDdPct;
     if (p.positions) state.positions = p.positions;
+    if (Array.isArray(p.tradeHistory)) state.tradeHistory = p.tradeHistory;
     if (p.lastClosedTs) state.lastClosedTs = p.lastClosedTs;
     if (typeof p.paused === "boolean") state.paused = p.paused;
-    logMsg(`Loaded state (${state.scans} scans, TF=${state.settings.timeframe}, Rev=${state.settings.revThreshMult}x, Exit=${state.settings.exitMode}).`);
+    logMsg(`Loaded state (${state.scans} scans, ${state.tradeHistory.length} closed trades).`);
   } catch (e) {
     logMsg(`State load warning: ${e.message}`, "WARN");
   }
@@ -122,6 +124,7 @@ function savePersisted() {
         peakEquity: state.peakEquity,
         maxDdPct: state.maxDdPct,
         positions: state.positions,
+        tradeHistory: state.tradeHistory,
         lastClosedTs: state.lastClosedTs,
       })
     );
@@ -333,44 +336,65 @@ function evaluateAGAIG(rawCandles, atrLen = 14, revMult = 4.0) {
   const avgVol = vols.slice(-21, -1).reduce((a, b) => a + b, 0) / 20 || 1;
   const moveFromExt = zzDir > 0 ? Math.max(0, zzExt - last.l) : Math.max(0, last.h - zzExt);
   const flipAtrDist = atr > 0 ? moveFromExt / atr : 0;
+  const safe = (v, d = 0) => (Number.isFinite(v) ? v : d);
 
   return {
-    candleTs: last.ts, close: last.c, atr,
-    atrPct: (atr / last.c) * 100, rsi,
-    ema21: ema21[ema21.length - 1], ema55: ema55[ema55.length - 1],
-    volRatio: last.v / avgVol, zzDir, zzExt,
-    zzSwBull: lastSwBull, zzSwBear: lastSwBear,
-    flipAtrDist, flipPct: Math.min(100, (flipAtrDist / revMult) * 100),
+    candleTs: last.ts,
+    close: safe(last.c),
+    atr: safe(atr),
+    atrPct: safe((atr / last.c) * 100),
+    rsi: safe(rsi, 50),
+    ema21: safe(ema21[ema21.length - 1], last.c),
+    ema55: safe(ema55[ema55.length - 1], last.c),
+    volRatio: safe(last.v / avgVol, 1),
+    zzDir,
+    zzExt: safe(zzExt, last.c),
+    zzSwBull: lastSwBull,
+    zzSwBear: lastSwBear,
+    flipAtrDist: safe(flipAtrDist),
+    flipPct: safe(Math.min(100, (flipAtrDist / revMult) * 100)),
   };
 }
 
-// ---------------- GROQ AI & EXCHANGE STOP LOSS ----------------
+// ---------------- GROQ AI (Reasoning-Model Safe JSON) ----------------
 async function askGroqAI(symbol, sideHint, sig) {
   const s = state.settings;
   if (!s.useAi) return { approve: true, confidence: 100, reason: `AI off; pure AGAIG ${s.revThreshMult}x ATR.` };
   if (!s.groqKey) return { approve: true, confidence: 65, reason: "No Groq key; AGAIG rule active." };
 
+  const modelName = (s.groqModel || "openai/gpt-oss-20b").trim();
   const prompt = `Evaluate ${symbol} (${s.timeframe}, ${s.leverage}x isolated) ${sideHint} outlook.
 AGAIG ${s.revThreshMult}x ATR ZigZag: dir=${sig.zzDir > 0 ? "UP-LEG" : "DOWN-LEG"}, flipProgress=${sig.flipAtrDist.toFixed(2)}/${s.revThreshMult} ATR.
 Close=${sig.close}, ATR=${sig.atrPct.toFixed(2)}%, RSI=${sig.rsi.toFixed(1)}, EMA21=${sig.ema21.toFixed(4)}, EMA55=${sig.ema55.toFixed(4)}, Vol=${sig.volRatio.toFixed(2)}x.
-Reply strictly in JSON: {"approve":true|false,"confidence":0-100,"reason":"max 14 words"}`;
+Reply strictly in JSON: {"approve":true,"confidence":75,"reason":"max 14 words"}`;
+
+  const reqBody = {
+    model: modelName,
+    messages: [
+      { role: "system", content: "Output only a valid JSON object with keys approve, confidence, reason." },
+      { role: "user", content: prompt },
+    ],
+    temperature: 0.1,
+    max_completion_tokens: 800,
+    response_format: { type: "json_object" },
+  };
+  if (modelName.includes("gpt-oss")) {
+    reqBody.reasoning_effort = "low";
+    reqBody.include_reasoning = false;
+  }
 
   try {
     const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${s.groqKey}` },
-      body: JSON.stringify({
-        model: s.groqModel || "openai/gpt-oss-20b",
-        messages: [
-          { role: "system", content: "Return strictly raw JSON. No markdown." },
-          { role: "user", content: prompt },
-        ],
-        temperature: 0.1,
-        max_tokens: 140,
-      }),
+      body: JSON.stringify(reqBody),
     });
     const json = await res.json();
+    if (!res.ok || json.error) {
+      throw new Error(json?.error?.message || `HTTP ${res.status}`);
+    }
     let txt = (json.choices?.[0]?.message?.content || "").trim();
+    if (!txt) throw new Error("Empty model response content");
     txt = txt.replace(/^```json/i, "").replace(/^```/, "").replace(/```$/, "").trim();
     const parsed = JSON.parse(txt);
     return {
@@ -380,7 +404,7 @@ Reply strictly in JSON: {"approve":true|false,"confidence":0-100,"reason":"max 1
     };
   } catch (e) {
     logMsg(`Groq fallback (allow): ${e.message}`, "WARN");
-    return { approve: true, confidence: 60, reason: "Groq fallback active." };
+    return { approve: true, confidence: 60, reason: `Groq fallback: ${e.message}` };
   }
 }
 
@@ -487,7 +511,6 @@ async function openPosition(instId, side, price, atr, reasonTag) {
       if (det?.[0]?.avgPx && Number(det[0].avgPx) > 0) fillPx = Number(det[0].avgPx);
     }
   } else {
-    // Realistic 0.05% OKX taker fee deduction on entry
     state.paperEquity -= sz * inst.ctVal * fillPx * 0.0005;
   }
 
@@ -540,6 +563,21 @@ async function closePosition(instId, exitPx, reason) {
   state.realizedPnl += pnl;
   if (pnl >= 0) state.wins++; else state.losses++;
 
+  state.tradeHistory.unshift({
+    id: `${Date.now()}-${instId}`,
+    instId,
+    side: pos.side,
+    szStr: pos.szStr,
+    entryPx: pos.entryPx,
+    exitPx,
+    pnl,
+    roePct,
+    reason,
+    openedAt: pos.openedAt || Date.now(),
+    closedAt: Date.now(),
+  });
+  if (state.tradeHistory.length > 50) state.tradeHistory.length = 50;
+
   delete state.positions[instId];
   getLivePortfolioStats();
   savePersisted();
@@ -582,7 +620,7 @@ async function managePositionStops(instId, markPx, atr) {
   if (pos.side === "long") {
     if (markPx > pos.highPx) pos.highPx = markPx;
     if (!pos.beLocked && pos.highPx >= pos.entryPx + s.breakevenAtr * useAtr) {
-      const bePx = pos.entryPx * 1.002; // covers round-trip fees
+      const bePx = pos.entryPx * 1.002;
       if (bePx > pos.slPx) { pos.slPx = bePx; pos.beLocked = true; slUpdated = true; justLockedBe = true; }
     }
     if (pos.highPx >= pos.entryPx + trailArmAtr * useAtr) {
@@ -646,7 +684,28 @@ async function scanCycle() {
       }
       for (const trackedId of Object.keys(state.positions)) {
         if (!liveIds.has(trackedId)) {
-          logMsg(`${trackedId} closed on OKX.`);
+          const p = state.positions[trackedId];
+          const estExit = state.marketData[trackedId]?.lastPx || p.slPx || p.entryPx;
+          const dir = p.side === "long" ? 1 : -1;
+          const pnl = dir * (estExit - p.entryPx) * p.sz * p.ctVal;
+          const roePct = p.marginUsed > 0 ? (pnl / p.marginUsed) * 100 : 0;
+          if (pnl >= 0) state.wins++; else state.losses++;
+          state.realizedPnl += pnl;
+          state.tradeHistory.unshift({
+            id: `${Date.now()}-${trackedId}`,
+            instId: trackedId,
+            side: p.side,
+            szStr: p.szStr,
+            entryPx: p.entryPx,
+            exitPx: estExit,
+            pnl,
+            roePct,
+            reason: "Closed on OKX (Exchange SL)",
+            openedAt: p.openedAt || Date.now(),
+            closedAt: Date.now(),
+          });
+          if (state.tradeHistory.length > 50) state.tradeHistory.length = 50;
+          logMsg(`${trackedId} closed on OKX (Exchange SL).`);
           delete state.positions[trackedId];
         }
       }
@@ -744,6 +803,7 @@ function sanitizeState() {
     posMode: state.posMode,
     marketData: state.marketData,
     positions: state.positions,
+    tradeHistory: state.tradeHistory,
     logs: state.logs,
     lastScanError: state.lastScanError,
   };
@@ -851,8 +911,9 @@ const server = http.createServer(async (req, res) => {
         state.wins = 0;
         state.losses = 0;
         state.positions = {};
+        state.tradeHistory = [];
         savePersisted();
-        logMsg("Paper wallet & stats reset to $1000.00.");
+        logMsg("Paper wallet & trade history reset to $1000.00.");
         return sendJson(res, 200, { ok: true, state: sanitizeState() });
       }
 
