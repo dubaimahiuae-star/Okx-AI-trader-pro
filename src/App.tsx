@@ -3,7 +3,6 @@ import React, { useEffect, useRef, useState } from "react";
 const CONN_STORAGE = "astra_railway_conn_v1";
 
 type TradeMode = "paper" | "demo" | "live";
-type ExitMode = "smart_hybrid" | "next_signal" | "trailing_sl";
 type Side = "long" | "short";
 
 interface MarketSnapshot {
@@ -12,15 +11,20 @@ interface MarketSnapshot {
   atr: number;
   atrPct: number;
   rsi: number;
+  adx15: number;
+  pdi: number;
+  mdi: number;
+  macdHist: number;
+  ema9: number;
   ema21: number;
   ema55: number;
   volRatio: number;
-  zzDir: number;
-  zzExt: number;
-  flipAtrDist: number;
-  flipPct: number;
   lastPx: number;
   spreadBps: number;
+  trendBias: string;
+  trendStrengthPct: number;
+  signalSide: Side | null;
+  score: number;
 }
 
 interface PositionTrack {
@@ -31,8 +35,10 @@ interface PositionTrack {
   ctVal: number;
   marginUsed: number;
   entryPx: number;
+  riskDist: number;
   slPx: number;
   beLocked: boolean;
+  stepLevel?: number;
 }
 
 interface TradeHistoryItem {
@@ -59,18 +65,18 @@ interface ServerState {
     hasTg: boolean;
     symbols: string[];
     timeframe: string;
+    trendTimeframe: string;
     leverage: number;
-    revThreshMult: number;
-    atrLength: number;
-    exitMode: ExitMode;
-    emergencySlPct: number;
-    initialSlAtr: number;
-    maxHardSlPct: number;
-    breakevenAtr: number;
-    trailAtr: number;
+    minAdx: number;
+    maxPositions: number;
     allocPct: number;
+    minSlPct: number;
+    maxSlPct: number;
+    dailyMaxLossPct: number;
   };
   paused: boolean;
+  dailyHalted?: boolean;
+  dailyPnl?: number;
   uptimeSec: number;
   scans: number;
   wins: number;
@@ -81,15 +87,12 @@ interface ServerState {
   availBalance?: number;
   totalPnl?: number;
   totalPnlPct?: number;
-  paperEquity?: number;
-  liveEquity?: number;
-  liveAvail?: number;
   maxDdPct: number;
   marketData: Record<string, MarketSnapshot>;
+  topSignals?: Array<{ sym: string; side: Side; score: number; adx: number; rsi: number }>;
   positions: Record<string, PositionTrack>;
   tradeHistory?: TradeHistoryItem[];
   logs: string[];
-  lastScanError: string;
 }
 
 interface SwarmNode {
@@ -133,10 +136,11 @@ body{margin:0;padding:env(safe-area-inset-top) 10px calc(18px + env(safe-area-in
 .stat-box{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:10px 12px}
 .stat-lbl{font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:.7px}
 .stat-num{font-size:20px;font-weight:800;margin-top:4px}
-.coin-tabs{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-bottom:10px}
-.coin-tab{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:8px 6px;text-align:center;cursor:pointer}
-.coin-tab.active{border-color:var(--cyan);background:rgba(25,227,245,.1)}
-.coin-sym{font-weight:800;font-size:12px}.coin-px{font-size:11px;color:var(--muted);margin-top:2px}
+.coin-strip{display:flex;gap:6px;overflow-x:auto;padding-bottom:6px;margin-bottom:8px;scrollbar-width:none}
+.coin-strip::-webkit-scrollbar{display:none}
+.coin-pill{flex:0 0 auto;min-width:78px;background:var(--card);border:1px solid var(--border);border-radius:10px;padding:7px 9px;text-align:center;cursor:pointer}
+.coin-pill.active{border-color:var(--cyan);background:rgba(25,227,245,.1)}
+.coin-sym{font-weight:800;font-size:11.5px}.coin-px{font-size:10.5px;color:var(--muted);margin-top:2px}
 .progress-wrap{width:100%;height:6px;background:#162238;border-radius:99px;overflow:hidden;margin:8px 0}
 .progress-fill{height:100%;background:linear-gradient(90deg,var(--cyan),var(--teal));transition:width .35s ease}
 canvas#swarmCanvas{width:100%;height:250px;display:block;border-radius:12px}
@@ -169,10 +173,7 @@ class ErrorBoundary extends React.Component<{ children: React.ReactNode }, { err
           <p style={{ fontSize: 12, color: "#94a3b8" }}>{this.state.error}</p>
           <button
             style={{ padding: "10px 14px", background: "#0f1729", color: "#19e3f5", border: "1px solid #19e3f5", borderRadius: 8 }}
-            onClick={() => {
-              localStorage.removeItem(CONN_STORAGE);
-              window.location.reload();
-            }}
+            onClick={() => { localStorage.removeItem(CONN_STORAGE); window.location.reload(); }}
           >
             Reset & Reload App
           </button>
@@ -188,23 +189,17 @@ function AstraDashboard() {
     try {
       const saved = JSON.parse(localStorage.getItem(CONN_STORAGE) || "{}");
       return saved.serverUrl || (window.location.hostname.includes("railway.app") ? window.location.origin : "");
-    } catch {
-      return "";
-    }
+    } catch { return ""; }
   });
   const [serverPin, setServerPin] = useState<string>(() => {
-    try {
-      return JSON.parse(localStorage.getItem(CONN_STORAGE) || "{}").serverPin || "";
-    } catch {
-      return "";
-    }
+    try { return JSON.parse(localStorage.getItem(CONN_STORAGE) || "{}").serverPin || ""; } catch { return ""; }
   });
 
   const [srv, setSrv] = useState<ServerState | null>(null);
   const [connStatus, setConnStatus] = useState<"connected" | "offline" | "unset">("unset");
   const [connError, setConnError] = useState<string>("");
-  const [selectedSymbol, setSelectedSymbol] = useState<string>("SOL-USDT-SWAP");
-  const [nodeInspect, setNodeInspect] = useState("TAP NODE TO INSPECT • 24/7 SWARM");
+  const [selectedSymbol, setSelectedSymbol] = useState<string>("BTC-USDT-SWAP");
+  const [nodeInspect, setNodeInspect] = useState("TAP NODE TO INSPECT • 30-COIN PRO");
   const [aiAdvice, setAiAdvice] = useState("Tap SCAN to query Groq AI on Railway.");
   const [openModal, setOpenModal] = useState<null | "keys" | "tg" | "settings">(null);
 
@@ -222,18 +217,12 @@ function AstraDashboard() {
   const [fTgToken, setFTgToken] = useState("");
   const [fTgChat, setFTgChat] = useState("");
 
-  const [fSyms, setFSyms] = useState("SOL-USDT-SWAP,DOGE-USDT-SWAP,SUI-USDT-SWAP");
-  const [fTf, setFTf] = useState("5m");
   const [fLev, setFLev] = useState(5);
-  const [fRev, setFRev] = useState(4.0);
-  const [fAtr, setFAtr] = useState(14);
-  const [fExitMode, setFExitMode] = useState<ExitMode>("smart_hybrid");
-  const [fEmergSl, setFEmergSl] = useState(10.0);
-  const [fInitSl, setFInitSl] = useState(4.5);
-  const [fMaxSl, setFMaxSl] = useState(6.0);
-  const [fBe, setFBe] = useState(2.5);
-  const [fTrail, setFTrail] = useState(3.0);
-  const [fAlloc, setFAlloc] = useState(28);
+  const [fAlloc, setFAlloc] = useState(90);
+  const [fMaxPos, setFMaxPos] = useState(1);
+  const [fMinAdx, setFMinAdx] = useState(18);
+  const [fMaxSl, setFMaxSl] = useState(1.5);
+  const [fDailyLoss, setFDailyLoss] = useState(12.0);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const nodesRef = useRef<SwarmNode[]>([]);
@@ -243,24 +232,15 @@ function AstraDashboard() {
   srvRef.current = srv;
   selSymRef.current = selectedSymbol;
 
-  function cleanUrl(u: string) {
-    return u.trim().replace(/\/+$/, "");
-  }
+  function cleanUrl(u: string) { return u.trim().replace(/\/+$/, ""); }
 
   async function apiCall(path: string, method: "GET" | "POST" = "GET", body?: Record<string, any>) {
     const base = cleanUrl(serverUrl);
-    if (!base) {
-      setConnStatus("unset");
-      return null;
-    }
+    if (!base) { setConnStatus("unset"); return null; }
     const headers: Record<string, string> = { "Content-Type": "application/json" };
     if (serverPin) headers["x-astra-pin"] = serverPin;
 
-    const res = await fetch(`${base}${path}`, {
-      method,
-      headers,
-      body: body ? JSON.stringify(body) : undefined,
-    });
+    const res = await fetch(`${base}${path}`, { method, headers, body: body ? JSON.stringify(body) : undefined });
     const data = await res.json();
     if (!res.ok || !data.ok) throw new Error(data.error || `HTTP ${res.status}`);
     if (data.state) {
@@ -276,16 +256,9 @@ function AstraDashboard() {
   }
 
   async function fetchLiveState() {
-    if (!cleanUrl(serverUrl)) {
-      setConnStatus("unset");
-      return;
-    }
-    try {
-      await apiCall("/api/state", "GET");
-    } catch (e: any) {
-      setConnStatus("offline");
-      setConnError(e?.message || "Unable to reach Railway server");
-    }
+    if (!cleanUrl(serverUrl)) { setConnStatus("unset"); return; }
+    try { await apiCall("/api/state", "GET"); }
+    catch (e: any) { setConnStatus("offline"); setConnError(e?.message || "Unable to reach Railway"); }
   }
 
   useEffect(() => {
@@ -299,24 +272,23 @@ function AstraDashboard() {
     const m = st.marketData[sym];
     const pos = st.positions?.[sym];
     if (!m) return [];
-    const ex = st.settings?.exitMode || "smart_hybrid";
     return [
-      { id: "ZZ", val: `${n(m.flipAtrDist, 1)}/${n(st.settings?.revThreshMult || 4, 1)}`, state: (m.zzDir || 1) > 0 ? 1 : -1 },
+      { id: "ADX", val: n(m.adx15, 1), state: (m.adx15 || 0) >= (st.settings?.minAdx || 18) ? 1 : -1 },
+      { id: "15M", val: m.trendBias || "CHOP", state: m.trendBias === "BULL" ? 1 : m.trendBias === "BEAR" ? -1 : 0 },
+      { id: "DI", val: `${n(m.pdi, 0)}/${n(m.mdi, 0)}`, state: (m.pdi || 0) > (m.mdi || 0) ? 1 : -1 },
+      { id: "MACD", val: (m.macdHist || 0) >= 0 ? "BULL" : "BEAR", state: (m.macdHist || 0) > 0 ? 1 : -1 },
+      { id: "RSI", val: n(m.rsi, 1), state: (m.rsi || 50) < 38 ? 1 : (m.rsi || 50) > 64 ? -1 : 0 },
+      { id: "EMA", val: (m.ema9 || 0) > (m.ema21 || 0) ? "9>21" : "9<21", state: (m.ema9 || 0) > (m.ema21 || 0) ? 1 : -1 },
       { id: "ATR", val: `${n(m.atrPct, 2)}%`, state: 0 },
-      { id: "RSI", val: n(m.rsi, 1), state: (m.rsi || 50) < 35 ? 1 : (m.rsi || 50) > 65 ? -1 : 0 },
-      { id: "EMA", val: (m.ema21 || 0) > (m.ema55 || 0) ? "BULL" : "BEAR", state: (m.ema21 || 0) > (m.ema55 || 0) ? 1 : -1 },
-      { id: "E50", val: (m.close || 0) > (m.ema55 || 0) ? "ABV" : "BLW", state: (m.close || 0) > (m.ema55 || 0) ? 1 : -1 },
-      { id: "VOL", val: `${n(m.volRatio, 2)}x`, state: (m.volRatio || 0) > 1.2 ? 1 : 0 },
-      { id: "MOM", val: (m.zzDir || 1) > 0 ? "UP" : "DN", state: (m.zzDir || 1) > 0 ? 1 : -1 },
-      { id: "SPR", val: `${n(m.spreadBps, 1)}bps`, state: (m.spreadBps || 0) < 10 ? 1 : -1 },
+      { id: "VOL", val: `${n(m.volRatio, 2)}x`, state: (m.volRatio || 0) >= 1.0 ? 1 : 0 },
+      { id: "SPR", val: `${n(m.spreadBps, 1)}bps`, state: (m.spreadBps || 0) <= 8 ? 1 : -1 },
+      { id: "SCR", val: `${m.score || 0}/100`, state: (m.score || 0) >= 60 ? 1 : 0 },
       { id: "LEV", val: `${st.settings?.leverage || 5}x`, state: 0 },
-      { id: "EXIT", val: ex === "smart_hybrid" ? "HYBRID" : ex === "next_signal" ? "NEXTSIG" : "TRAIL", state: 1 },
-      { id: "SL", val: pos && Number(pos.slPx) > 0 ? n(pos.slPx, 3) : "ARMED", state: pos ? 1 : 0 },
-      { id: "BE", val: pos?.beLocked ? "LOCKED" : `${n(st.settings?.breakevenAtr || 2.5, 1)}x`, state: pos?.beLocked ? 1 : 0 },
+      { id: "MGN", val: `${st.settings?.allocPct || 90}%`, state: 1 },
+      { id: "SL", val: pos ? n(pos.slPx, 4) : "1R", state: pos ? 1 : 0 },
+      { id: "STEP", val: pos ? `S${pos.stepLevel || 0}` : "2-STEP", state: (pos?.stepLevel || 0) > 0 ? 1 : 0 },
       { id: "GROQ", val: st.settings?.useAi ? "ON" : "OFF", state: st.settings?.useAi ? 1 : 0 },
-      { id: "OKX", val: (st.settings?.mode || "paper").toUpperCase(), state: 1 },
-      { id: "TG", val: st.settings?.tgEnabled ? "ON" : "OFF", state: st.settings?.tgEnabled ? 1 : 0 },
-      { id: "POS", val: `${Object.keys(st.positions || {}).length}/3`, state: Object.keys(st.positions || {}).length ? 1 : 0 },
+      { id: "POS", val: `${Object.keys(st.positions || {}).length}/${st.settings?.maxPositions || 1}`, state: Object.keys(st.positions || {}).length ? 1 : 0 },
     ];
   }
 
@@ -385,17 +357,17 @@ function AstraDashboard() {
           ctx.arc(cx, cy, 33, 0, Math.PI * 2);
           ctx.fillStyle = "#040812";
           ctx.fill();
-          ctx.strokeStyle = m ? ((m.zzDir || 1) > 0 ? "#10b981" : "#f43f5e") : "#19e3f5";
+          ctx.strokeStyle = m ? (m.trendBias === "BULL" ? "#10b981" : m.trendBias === "BEAR" ? "#f43f5e" : "#f59e0b") : "#19e3f5";
           ctx.lineWidth = 2.2;
           ctx.stroke();
 
           ctx.fillStyle = "#e2e8f0";
           ctx.font = "bold 10.5px monospace";
           ctx.textAlign = "center";
-          ctx.fillText(m ? ((m.zzDir || 1) > 0 ? "BULL LEG" : "BEAR LEG") : "5m CLOUD", cx, cy - 6);
+          ctx.fillText(m ? m.trendBias : "QUANT", cx, cy - 6);
           ctx.fillStyle = "#19e3f5";
           ctx.font = "bold 10px monospace";
-          ctx.fillText(m ? `${n(m.flipPct, 0)}% FLIP` : "--", cx, cy + 10);
+          ctx.fillText(m ? `ADX ${n(m.adx15, 0)}` : "--", cx, cy + 10);
         }
       }
       rafId = requestAnimationFrame(draw);
@@ -407,8 +379,8 @@ function AstraDashboard() {
   const st = srv;
   const s = st?.settings;
   const isPaper = (s?.mode || "paper") === "paper";
-  const eq = Number(st?.totalEquity ?? (isPaper ? st?.paperEquity : st?.liveEquity) ?? 1000);
-  const avail = Number(st?.availBalance ?? st?.liveAvail ?? eq);
+  const eq = Number(st?.totalEquity ?? 1000);
+  const avail = Number(st?.availBalance ?? eq);
   const totalPnl = Number(st?.totalPnl ?? st?.realizedPnl ?? 0);
   const totalPnlPct = Number(st?.totalPnlPct ?? 0);
   const totalTrades = Number(st?.wins || 0) + Number(st?.losses || 0);
@@ -425,43 +397,12 @@ function AstraDashboard() {
   const bulls = nodes.filter((nd) => nd.state > 0).length;
   const bears = nodes.filter((nd) => nd.state < 0).length;
   const neut = Math.max(0, 16 - bulls - bears);
-  const symList = Array.isArray(s?.symbols) && s.symbols.length ? s.symbols : ["SOL-USDT-SWAP", "DOGE-USDT-SWAP", "SUI-USDT-SWAP"];
+
+  const rawSyms = Array.isArray(s?.symbols) && s.symbols.length ? s.symbols : ["BTC-USDT-SWAP", "ETH-USDT-SWAP", "SOL-USDT-SWAP"];
+  const orderedSyms = [...rawSyms].sort((a, b) => (st?.positions?.[b] ? 1 : 0) - (st?.positions?.[a] ? 1 : 0));
   const posList = Object.values(st?.positions || {});
   const histList = Array.isArray(st?.tradeHistory) ? st!.tradeHistory! : [];
-
-  function openKeysModal() {
-    setFUrl(serverUrl);
-    setFPin(serverPin);
-    if (s) {
-      setFMode(s.mode);
-      setFGroqModel(s.groqModel || "openai/gpt-oss-20b");
-      setFUseAi(Boolean(s.useAi));
-    }
-    setOpenModal("keys");
-  }
-
-  function openTgModal() {
-    if (s) setFTgOn(Boolean(s.tgEnabled));
-    setOpenModal("tg");
-  }
-
-  function openSettingsModal() {
-    if (s) {
-      setFSyms(symList.join(","));
-      setFTf(s.timeframe || "5m");
-      setFLev(Number(s.leverage || 5));
-      setFRev(Number(s.revThreshMult || 4.0));
-      setFAtr(Number(s.atrLength || 14));
-      setFExitMode(s.exitMode || "smart_hybrid");
-      setFEmergSl(Number(s.emergencySlPct ?? 10.0));
-      setFInitSl(Number(s.initialSlAtr || 4.5));
-      setFMaxSl(Number(s.maxHardSlPct || 6.0));
-      setFBe(Number(s.breakevenAtr || 2.5));
-      setFTrail(Number(s.trailAtr || 3.0));
-      setFAlloc(Number(s.allocPct || 28));
-    }
-    setOpenModal("settings");
-  }
+  const topPicks = Array.isArray(st?.topSignals) ? st!.topSignals! : [];
 
   return (
     <>
@@ -473,11 +414,11 @@ function AstraDashboard() {
           <div>OKX <span className="astra-txt">Astra</span></div>
           <span className="badge mono">{shortSym}</span>
         </div>
-        <span className="badge mono">{s?.timeframe || "5m"} • {s?.leverage || 5}x • {n(s?.revThreshMult || 4, 1)}xATR</span>
+        <span className="badge mono">{rawSyms.length} COINS • {s?.allocPct || 90}% @ {s?.leverage || 5}x</span>
       </div>
 
       <div className="substatus mono">
-        <span className={`dot-live ${connStatus !== "connected" || st?.paused ? "dot-paused" : ""}`} />
+        <span className={`dot-live ${connStatus !== "connected" || st?.paused || st?.dailyHalted ? "dot-paused" : ""}`} />
         <span>RUN {hh}:{mm}:{ss}</span> •
         <span className={isPaper ? "pill-paper" : "pill-live"}>{(s?.mode || "PAPER").toUpperCase()}</span> •
         <span className={connStatus === "connected" ? "pill-on" : "neg-red"}>
@@ -493,7 +434,18 @@ function AstraDashboard() {
             <div className="mono" style={{ fontSize: 12, color: "#fbbf24" }}>
               {connStatus === "unset" ? "Tap 🔑 to enter your full Railway URL." : `Railway unreachable: ${connError}`}
             </div>
-            <button className="btn btn-cyan" onClick={openKeysModal}>Connect</button>
+            <button className="btn btn-cyan" onClick={() => { setFUrl(serverUrl); setFPin(serverPin); setOpenModal("keys"); }}>Connect</button>
+          </div>
+        </div>
+      )}
+
+      {st?.dailyHalted && (
+        <div className="card" style={{ borderColor: "#f43f5e" }}>
+          <div className="row">
+            <div className="mono" style={{ fontSize: 12, color: "#fb7185" }}>
+              Daily Loss Limit (-{n(s?.dailyMaxLossPct, 1)}%) reached. Entries paused until tomorrow UTC.
+            </div>
+            <button className="btn btn-danger" onClick={() => apiCall("/api/pause", "POST", { paused: false })}>Override</button>
           </div>
         </div>
       )}
@@ -511,12 +463,10 @@ function AstraDashboard() {
             </div>
           </div>
           <div className="controls">
-            <button className="btn btn-sm" onClick={() => apiCall("/api/pause", "POST", { paused: !st?.paused })}>
-              {st?.paused ? "▶" : "||"}
-            </button>
-            <button className="btn btn-sm" onClick={openKeysModal}>🔑</button>
-            <button className="btn btn-sm" onClick={openTgModal}>✈️</button>
-            <button className="btn btn-sm" onClick={openSettingsModal}>⚙️</button>
+            <button className="btn btn-sm" onClick={() => apiCall("/api/pause", "POST", { paused: !st?.paused })}>{st?.paused ? "▶" : "||"}</button>
+            <button className="btn btn-sm" onClick={() => { setFUrl(serverUrl); setFPin(serverPin); if (s) { setFMode(s.mode); setFGroqModel(s.groqModel); setFUseAi(s.useAi); } setOpenModal("keys"); }}>🔑</button>
+            <button className="btn btn-sm" onClick={() => { if (s) setFTgOn(s.tgEnabled); setOpenModal("tg"); }}>✈️</button>
+            <button className="btn btn-sm" onClick={() => { if (s) { setFLev(s.leverage); setFAlloc(s.allocPct); setFMaxPos(s.maxPositions); setFMinAdx(s.minAdx); setFMaxSl(s.maxSlPct); setFDailyLoss(s.dailyMaxLossPct); } setOpenModal("settings"); }}>⚙️</button>
           </div>
         </div>
       </div>
@@ -524,31 +474,23 @@ function AstraDashboard() {
       <div className="card">
         <div className="row" style={{ fontSize: 11 }}>
           <span className="mono" style={{ color: "var(--cyan)", fontWeight: 700 }}>
-            {s?.exitMode === "smart_hybrid"
-              ? "SMART HYBRID (BE + TRAIL)"
-              : s?.exitMode === "next_signal"
-              ? "HOLD TILL NEXT SIGNAL"
-              : "TRAILING SL MODE"}
+            PRO QUANT • {s?.allocPct || 90}% MARGIN @ {s?.leverage || 5}x
           </span>
           <span className="mono" style={{ color: "var(--teal)", fontWeight: 700 }}>${n(avail, 2)} AVAIL</span>
         </div>
         <div className="row" style={{ marginTop: 8 }}>
           <div className="mono" style={{ fontSize: 11, color: "var(--muted)" }}>
-            Unrealized:{" "}
-            <b className={Number(st?.unrealizedPnl || 0) >= 0 ? "pos-green" : "neg-red"}>
-              {Number(st?.unrealizedPnl || 0) >= 0 ? "+" : ""}${n(st?.unrealizedPnl, 2)}
-            </b>
+            Unrealized: <b className={Number(st?.unrealizedPnl || 0) >= 0 ? "pos-green" : "neg-red"}>{Number(st?.unrealizedPnl || 0) >= 0 ? "+" : ""}${n(st?.unrealizedPnl, 2)}</b>
+            {" • "}Today: <b className={Number(st?.dailyPnl || 0) >= 0 ? "pos-green" : "neg-red"}>{Number(st?.dailyPnl || 0) >= 0 ? "+" : ""}${n(st?.dailyPnl, 2)}</b>
           </div>
           <button
             className="btn btn-cyan"
             onClick={async () => {
-              setAiAdvice("Querying Groq AI on Railway...");
+              setAiAdvice(`Querying Groq AI for ${shortBase}...`);
               try {
                 const res = await apiCall("/api/scan", "POST", { symbol: selectedSymbol });
                 if (res?.ai) setAiAdvice(`Groq (${res.ai.confidence}%): ${res.ai.reason}`);
-              } catch (e: any) {
-                setAiAdvice(`Scan failed: ${e?.message || "error"}`);
-              }
+              } catch (e: any) { setAiAdvice(`Scan failed: ${e?.message}`); }
             }}
           >
             ↻ SCAN
@@ -563,8 +505,8 @@ function AstraDashboard() {
           <div className="stat-num mono"><span className="pos-green">{totalTrades}</span> <span style={{ fontSize: 12, color: "var(--muted)" }}>{st?.wins || 0}W/{st?.losses || 0}L</span></div>
         </div>
         <div className="stat-box">
-          <div className="stat-lbl">Open Pos (Steady 3)</div>
-          <div className="stat-num mono"><span style={{ color: "var(--purple)" }}>{posList.length}</span><span style={{ color: "var(--muted)", fontSize: 14 }}> / 3</span></div>
+          <div className="stat-lbl">Open Pos</div>
+          <div className="stat-num mono"><span style={{ color: "var(--purple)" }}>{posList.length}</span><span style={{ color: "var(--muted)", fontSize: 14 }}> / {s?.maxPositions || 1}</span></div>
         </div>
         <div className="stat-box">
           <div className="stat-lbl">Realized P&L</div>
@@ -574,15 +516,16 @@ function AstraDashboard() {
         </div>
       </div>
 
-      <div className="coin-tabs">
-        {symList.map((sym) => {
+      <div className="coin-strip">
+        {orderedSyms.map((sym) => {
           const md = st?.marketData?.[sym];
           const active = sym === selectedSymbol ? "active" : "";
           const base = sym.split("-")[0];
+          const hasPos = Boolean(st?.positions?.[sym]);
           return (
-            <div key={sym} className={`coin-tab ${active}`} onClick={() => setSelectedSymbol(sym)}>
-              <div className="coin-sym">{base} {st?.positions?.[sym] ? "•" : ""}</div>
-              <div className="coin-px mono">{md ? n(md.lastPx, 4) : "..."}</div>
+            <div key={sym} className={`coin-pill ${active}`} onClick={() => setSelectedSymbol(sym)}>
+              <div className="coin-sym">{base} {hasPos ? "•" : md?.signalSide ? "⚡" : ""}</div>
+              <div className="coin-px mono">{md ? n(md.lastPx, md.lastPx < 0.01 ? 6 : 4) : "..."}</div>
             </div>
           );
         })}
@@ -590,13 +533,15 @@ function AstraDashboard() {
 
       <div className="card">
         <div className="row">
-          <span className="mono" style={{ fontSize: 11, color: "var(--muted)" }}>REGIME ({shortBase} • {s?.timeframe || "5m"})</span>
-          <span className="mono" style={{ fontSize: 11, color: "var(--cyan)" }}>AGAIG v3.8.1 Quant</span>
+          <span className="mono" style={{ fontSize: 11, color: "var(--muted)" }}>QUANT REGIME ({shortBase} • 15m/5m)</span>
+          <span className="mono" style={{ fontSize: 11, color: "var(--cyan)" }}>ADX {m ? n(m.adx15, 1) : "--"} (Min {s?.minAdx || 18})</span>
         </div>
         <div className="row" style={{ marginTop: 4 }}>
-          <div style={{ fontSize: 17, fontWeight: 800 }}>{m ? ((m.ema21 || 0) > (m.ema55 || 0) ? "Uptrend" : "Downtrend") : "Waiting for Railway..."}</div>
+          <div style={{ fontSize: 17, fontWeight: 800 }}>
+            {m ? (m.trendBias === "BULL" ? "15m Uptrend" : m.trendBias === "BEAR" ? "15m Downtrend" : "Consolidating (Skip)") : "Scanning 30 coins..."}
+          </div>
           <div className="mono" style={{ fontSize: 12, color: "var(--cyan)" }}>
-            {m ? ((m.zzDir || 1) > 0 ? "UP-LEG (Watch Bear)" : "DOWN-LEG (Watch Bull)") : "--"}
+            {m?.signalSide ? `${m.signalSide.toUpperCase()} (${m.score})` : "WAIT SETUP"}
           </div>
         </div>
         <div className="row mono" style={{ fontSize: 11, color: "#cbd5e1", marginTop: 6 }}>
@@ -604,19 +549,33 @@ function AstraDashboard() {
           <span>ATR <b>{m ? `${n(m.atrPct, 2)}%` : "--"}</b></span>
           <span>VOL <b>{m ? `${n(m.volRatio, 2)}x` : "--"}</b></span>
         </div>
-        <div className="progress-wrap"><div className="progress-fill" style={{ width: `${m ? n(m.flipPct, 1) : 0}%` }} /></div>
+        <div className="progress-wrap"><div className="progress-fill" style={{ width: `${m ? n(m.trendStrengthPct, 1) : 0}%` }} /></div>
         <div className="row mono" style={{ fontSize: 11, color: "var(--muted)" }}>
-          <span>FLIP {m ? n(m.flipAtrDist, 2) : "0.00"} / {n(s?.revThreshMult || 4, 1)} ATR</span>
+          <span>MACD {m ? (m.macdHist >= 0 ? `+${n(m.macdHist, 5)}` : n(m.macdHist, 5)) : "--"}</span>
           <span>SPREAD {m ? n(m.spreadBps, 1) : "--"} bps</span>
         </div>
       </div>
+
+      {topPicks.length > 0 && (
+        <div className="card">
+          <div className="mono" style={{ fontSize: 11, color: "var(--cyan)", fontWeight: 700, marginBottom: 6 }}>
+            30-COIN TOP SETUPS RIGHT NOW
+          </div>
+          {topPicks.map((tp) => (
+            <div key={tp.sym} className="row mono" style={{ fontSize: 11, padding: "4px 0", borderBottom: "1px solid #131e33" }} onClick={() => setSelectedSymbol(tp.sym)}>
+              <span><b className={tp.side === "long" ? "tag-long" : "tag-short"}>{tp.side.toUpperCase()}</b> {tp.sym.replace("-SWAP", "")}</span>
+              <span>ADX {n(tp.adx, 0)} • RSI {n(tp.rsi, 0)} • <b style={{ color: "var(--cyan)" }}>Score {tp.score}</b></span>
+            </div>
+          ))}
+        </div>
+      )}
 
       <div className="card">
         <div className="row mono" style={{ fontSize: 11, marginBottom: 4 }}>
           <span style={{ color: "var(--cyan)", fontWeight: 700 }}>
             CHROMA SWARM <span style={{ color: "var(--text)", marginLeft: 6 }}>{m ? `${bulls}B / ${bears}S / ${neut}N` : "--"}</span>
           </span>
-          <span style={{ color: "var(--teal)", fontWeight: 700 }}>{m ? `${shortBase}/USDT ${n(m.lastPx, 4)}` : "--"}</span>
+          <span style={{ color: "var(--teal)", fontWeight: 700 }}>{m ? `${shortBase} ${n(m.lastPx, m.lastPx < 0.01 ? 6 : 4)}` : "--"}</span>
         </div>
         <canvas
           ref={canvasRef}
@@ -635,7 +594,7 @@ function AstraDashboard() {
         />
         <div className="row mono" style={{ fontSize: 10, color: "var(--muted)", marginTop: 4 }}>
           <span>{nodeInspect}</span>
-          <span>TF: {s?.timeframe || "5m"}</span>
+          <span>15m Trend + 5m Entry</span>
         </div>
       </div>
 
@@ -646,7 +605,7 @@ function AstraDashboard() {
         </div>
         {posList.length === 0 ? (
           <div style={{ marginTop: 6, color: "var(--muted)", fontSize: 12 }}>
-            No active positions. Scanning 3 steady pairs on {s?.timeframe || "5m"} 24/7...
+            No active positions. Scanning {rawSyms.length} coins for top setup ({s?.allocPct || 90}% margin)...
           </div>
         ) : (
           posList.map((p) => {
@@ -654,6 +613,9 @@ function AstraDashboard() {
             const dir = p.side === "long" ? 1 : -1;
             const uPnl = dir * (curPx - Number(p.entryPx || 0)) * Number(p.sz || 0) * Number(p.ctVal || 1);
             const roe = Number(p.marginUsed || 0) > 0 ? (uPnl / Number(p.marginUsed)) * 100 : 0;
+            const rDist = Number(p.riskDist || p.entryPx * 0.01);
+            const rNow = rDist > 0 ? (dir * (curPx - p.entryPx)) / rDist : 0;
+            const dec = p.entryPx < 0.01 ? 6 : 4;
             return (
               <div key={p.instId} className="pos-card">
                 <div className="row">
@@ -663,15 +625,15 @@ function AstraDashboard() {
                   <button className="btn btn-danger" onClick={() => apiCall("/api/close", "POST", { symbol: p.instId })}>CLOSE</button>
                 </div>
                 <div className="row mono" style={{ fontSize: 11, marginTop: 5 }}>
-                  <span>Entry: {n(p.entryPx, 4)}</span>
-                  <span>Mark: {n(curPx, 4)}</span>
+                  <span>Entry: {n(p.entryPx, dec)}</span>
+                  <span>Mark: {n(curPx, dec)}</span>
                   <span className={uPnl >= 0 ? "pos-green" : "neg-red"}>
                     {uPnl >= 0 ? "+" : ""}${n(uPnl, 2)} ({roe >= 0 ? "+" : ""}{n(roe, 1)}%)
                   </span>
                 </div>
                 <div className="row mono" style={{ fontSize: 11, marginTop: 4, color: "var(--cyan)" }}>
-                  <span>{Number(p.slPx) > 0 ? `SL: ${n(p.slPx, 4)}` : "SL: OFF"}</span>
-                  <span>{p.beLocked ? "🔒 BE + TRAIL" : s?.exitMode === "next_signal" ? "⏳ NEXT SIGNAL" : "🛡️ HARD SL"}</span>
+                  <span>SL: {n(p.slPx, dec)} ({rNow >= 0 ? "+" : ""}{n(rNow, 2)}R)</span>
+                  <span>{p.stepLevel === 2 ? "🚀 STEP 2 TRAIL" : p.stepLevel === 1 ? "🔒 STEP 1 PROFIT" : "🛡️ 1R HARD SL"}</span>
                 </div>
               </div>
             );
@@ -679,7 +641,6 @@ function AstraDashboard() {
         )}
       </div>
 
-      {/* FINISHED TRADE HISTORY */}
       <div className="card">
         <div className="row">
           <span className="mono" style={{ fontSize: 11, color: "var(--cyan)", fontWeight: 700 }}>
@@ -691,32 +652,32 @@ function AstraDashboard() {
         </div>
         {histList.length === 0 ? (
           <div style={{ marginTop: 6, color: "var(--muted)", fontSize: 12 }}>
-            No finished trades yet. Closed trades appear here with P&L and exit reason.
+            No finished trades yet.
           </div>
         ) : (
           <div className="hist-list">
-            {histList.map((h) => (
-              <div key={h.id} className="pos-card">
-                <div className="row">
-                  <span>
-                    <b className={h.side === "long" ? "tag-long" : "tag-short"}>{(h.side || "long").toUpperCase()}</b>{" "}
-                    <b>{h.instId}</b>
-                  </span>
-                  <span className={`mono ${Number(h.pnl) >= 0 ? "pos-green" : "neg-red"}`} style={{ fontWeight: 800 }}>
-                    {Number(h.pnl) >= 0 ? "+" : ""}${n(h.pnl, 2)} ({Number(h.roePct) >= 0 ? "+" : ""}{n(h.roePct, 1)}%)
-                  </span>
+            {histList.map((h) => {
+              const dec = h.entryPx < 0.01 ? 6 : 4;
+              return (
+                <div key={h.id} className="pos-card">
+                  <div className="row">
+                    <span>
+                      <b className={h.side === "long" ? "tag-long" : "tag-short"}>{(h.side || "long").toUpperCase()}</b> <b>{h.instId}</b>
+                    </span>
+                    <span className={`mono ${Number(h.pnl) >= 0 ? "pos-green" : "neg-red"}`} style={{ fontWeight: 800 }}>
+                      {Number(h.pnl) >= 0 ? "+" : ""}${n(h.pnl, 2)} ({Number(h.roePct) >= 0 ? "+" : ""}{n(h.roePct, 1)}%)
+                    </span>
+                  </div>
+                  <div className="row mono" style={{ fontSize: 11, marginTop: 4, color: "#cbd5e1" }}>
+                    <span>{n(h.entryPx, dec)} → {n(h.exitPx, dec)}</span>
+                    <span style={{ color: "var(--muted)" }}>
+                      {h.closedAt ? new Date(h.closedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : ""}
+                    </span>
+                  </div>
+                  <div className="mono" style={{ fontSize: 10.5, marginTop: 3, color: "var(--cyan)" }}>{h.reason}</div>
                 </div>
-                <div className="row mono" style={{ fontSize: 11, marginTop: 4, color: "#cbd5e1" }}>
-                  <span>{n(h.entryPx, 4)} → {n(h.exitPx, 4)}</span>
-                  <span style={{ color: "var(--muted)" }}>
-                    {h.closedAt ? new Date(h.closedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : ""}
-                  </span>
-                </div>
-                <div className="mono" style={{ fontSize: 10.5, marginTop: 3, color: "var(--cyan)" }}>
-                  {h.reason}
-                </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </div>
@@ -748,8 +709,8 @@ function AstraDashboard() {
       {openModal === "keys" && (
         <div className="modal-bg open">
           <div className="modal">
-            <h3>🔑 Railway Server & API Keys</h3>
-            <div className="field"><label>Railway Server URL</label><input type="text" placeholder="https://okx-ai-trader-pro-production-xxxx.up.railway.app" value={fUrl} onChange={(e) => setFUrl(e.target.value)} /></div>
+            <h3>🔑 Railway & Live OKX Keys</h3>
+            <div className="field"><label>Railway Server URL</label><input type="text" value={fUrl} onChange={(e) => setFUrl(e.target.value)} /></div>
             <div className="field"><label>Server PIN (if ASTRA_PIN set)</label><input type="password" value={fPin} onChange={(e) => setFPin(e.target.value)} /></div>
             <div className="field">
               <label>Execution Mode (on Railway)</label>
@@ -768,7 +729,7 @@ function AstraDashboard() {
               <label>Groq AI Confirmation</label>
               <select value={String(fUseAi)} onChange={(e) => setFUseAi(e.target.value === "true")}>
                 <option value="true">Enabled</option>
-                <option value="false">Disabled (Pure AGAIG)</option>
+                <option value="false">Disabled (Pure Quant)</option>
               </select>
             </div>
             <div className="row" style={{ marginTop: 12 }}>
@@ -778,20 +739,14 @@ function AstraDashboard() {
                 onClick={async () => {
                   const u = cleanUrl(fUrl);
                   localStorage.setItem(CONN_STORAGE, JSON.stringify({ serverUrl: u, serverPin: fPin }));
-                  setServerUrl(u);
-                  setServerPin(fPin);
-                  setOpenModal(null);
+                  setServerUrl(u); setServerPin(fPin); setOpenModal(null);
                   if (u) {
                     try {
                       const headers: Record<string, string> = { "Content-Type": "application/json" };
                       if (fPin) headers["x-astra-pin"] = fPin;
                       await fetch(`${u}/api/keys`, {
-                        method: "POST",
-                        headers,
-                        body: JSON.stringify({
-                          mode: fMode, okxKey: fOkxKey, okxSecret: fOkxSec, okxPass: fOkxPass,
-                          groqKey: fGroqKey, groqModel: fGroqModel, useAi: fUseAi,
-                        }),
+                        method: "POST", headers,
+                        body: JSON.stringify({ mode: fMode, okxKey: fOkxKey, okxSecret: fOkxSec, okxPass: fOkxPass, groqKey: fGroqKey, groqModel: fGroqModel, useAi: fUseAi }),
                       });
                     } catch {}
                   }
@@ -829,65 +784,29 @@ function AstraDashboard() {
       {openModal === "settings" && (
         <div className="modal-bg open">
           <div className="modal">
-            <h3>⚙️ AGAIG 5m • Exit & Risk</h3>
-            <div className="field"><label>3 Steady Volatile Coins</label><input type="text" value={fSyms} onChange={(e) => setFSyms(e.target.value)} /></div>
+            <h3>⚙️ Pro Quant Money Management</h3>
             <div className="grid2">
-              <div className="field">
-                <label>Timeframe</label>
-                <select value={fTf} onChange={(e) => setFTf(e.target.value)}>
-                  <option value="1m">1m</option>
-                  <option value="5m">5m (Recommended)</option>
-                  <option value="15m">15m</option>
-                  <option value="1H">1H</option>
-                </select>
-              </div>
-              <div className="field"><label>Leverage</label><input type="number" min={1} max={20} value={fLev} onChange={(e) => setFLev(Number(e.target.value))} /></div>
+              <div className="field"><label>Leverage (Isolated)</label><input type="number" min={1} max={20} value={fLev} onChange={(e) => setFLev(Number(e.target.value))} /></div>
+              <div className="field"><label>Margin Per Trade (%)</label><input type="number" min={5} max={95} value={fAlloc} onChange={(e) => setFAlloc(Number(e.target.value))} /></div>
             </div>
             <div className="grid2">
-              <div className="field"><label>AGAIG Reversal (x ATR)</label><input type="number" step={0.5} value={fRev} onChange={(e) => setFRev(Number(e.target.value))} /></div>
-              <div className="field"><label>ATR Length</label><input type="number" value={fAtr} onChange={(e) => setFAtr(Number(e.target.value))} /></div>
+              <div className="field"><label>Max Concurrent Trades</label><input type="number" min={1} max={5} value={fMaxPos} onChange={(e) => setFMaxPos(Number(e.target.value))} /></div>
+              <div className="field"><label>Min 15m ADX (Chop Filter)</label><input type="number" min={10} max={35} value={fMinAdx} onChange={(e) => setFMinAdx(Number(e.target.value))} /></div>
             </div>
-            <div className="field">
-              <label>Exit Strategy</label>
-              <select value={fExitMode} onChange={(e) => setFExitMode(e.target.value as ExitMode)}>
-                <option value="smart_hybrid">Smart Hybrid (Flip + BE Lock + Profit Trail)</option>
-                <option value="next_signal">Exit Till Next Signal Only</option>
-                <option value="trailing_sl">Classic ATR Trailing Stop Loss</option>
-              </select>
+            <div className="grid2">
+              <div className="field"><label>Max Hard SL (%)</label><input type="number" step={0.1} min={0.8} max={6} value={fMaxSl} onChange={(e) => setFMaxSl(Number(e.target.value))} /></div>
+              <div className="field"><label>Daily Loss Halt (%)</label><input type="number" step={0.5} min={2} max={30} value={fDailyLoss} onChange={(e) => setFDailyLoss(Number(e.target.value))} /></div>
             </div>
-            {fExitMode === "next_signal" ? (
-              <div className="field">
-                <label>Emergency Crash Guard SL % (0 = Off, 10 = Safe 5x)</label>
-                <input type="number" step={1} min={0} max={18} value={fEmergSl} onChange={(e) => setFEmergSl(Number(e.target.value))} />
-              </div>
-            ) : (
-              <>
-                <div className="grid2">
-                  <div className="field"><label>Initial Hard SL (x ATR)</label><input type="number" step={0.2} value={fInitSl} onChange={(e) => setFInitSl(Number(e.target.value))} /></div>
-                  <div className="field"><label>Max Hard SL Cap (%)</label><input type="number" step={0.5} value={fMaxSl} onChange={(e) => setFMaxSl(Number(e.target.value))} /></div>
-                </div>
-                <div className="grid2">
-                  <div className="field"><label>Break-Even (x ATR)</label><input type="number" step={0.2} value={fBe} onChange={(e) => setFBe(Number(e.target.value))} /></div>
-                  <div className="field"><label>Trailing SL (x ATR)</label><input type="number" step={0.2} value={fTrail} onChange={(e) => setFTrail(Number(e.target.value))} /></div>
-                </div>
-              </>
-            )}
-            <div className="field"><label>Margin Per Coin (%)</label><input type="number" min={5} max={32} value={fAlloc} onChange={(e) => setFAlloc(Number(e.target.value))} /></div>
             <div className="row" style={{ marginTop: 12 }}>
               {isPaper && (
-                <button className="btn btn-danger" onClick={async () => { await apiCall("/api/reset-paper", "POST", {}); setOpenModal(null); }}>
-                  Reset $1k
-                </button>
+                <button className="btn btn-danger" onClick={async () => { await apiCall("/api/reset-paper", "POST", {}); setOpenModal(null); }}>Reset $1k</button>
               )}
               <button className="btn" onClick={() => setOpenModal(null)}>Cancel</button>
               <button
                 className="btn btn-cyan"
                 onClick={async () => {
-                  const symbols = fSyms.split(",").map((x) => x.trim().toUpperCase()).filter(Boolean).slice(0, 3);
                   await apiCall("/api/settings", "POST", {
-                    symbols, timeframe: fTf, leverage: fLev, revThreshMult: fRev, atrLength: fAtr,
-                    exitMode: fExitMode, emergencySlPct: fEmergSl,
-                    initialSlAtr: fInitSl, maxHardSlPct: fMaxSl, breakevenAtr: fBe, trailAtr: fTrail, allocPct: fAlloc,
+                    leverage: fLev, allocPct: fAlloc, maxPositions: fMaxPos, minAdx: fMinAdx, maxSlPct: fMaxSl, dailyMaxLossPct: fDailyLoss,
                   });
                   setOpenModal(null);
                 }}
