@@ -3,7 +3,7 @@ import React, { useEffect, useRef, useState } from "react";
 const CONN_STORAGE = "astra_railway_conn_v1";
 
 type TradeMode = "paper" | "demo" | "live";
-type ExitMode = "next_signal" | "trailing_sl";
+type ExitMode = "smart_hybrid" | "next_signal" | "trailing_sl";
 type Side = "long" | "short";
 
 interface MarketSnapshot {
@@ -63,9 +63,11 @@ interface ServerState {
   wins: number;
   losses: number;
   realizedPnl: number;
-  paperEquity: number;
-  liveEquity: number;
-  liveAvail: number;
+  unrealizedPnl: number;
+  totalEquity: number;
+  availBalance: number;
+  totalPnl: number;
+  totalPnlPct: number;
   maxDdPct: number;
   marketData: Record<string, MarketSnapshot>;
   positions: Record<string, PositionTrack>;
@@ -102,7 +104,7 @@ export default function App() {
   const [connStatus, setConnStatus] = useState<"connected" | "offline" | "unset">("unset");
   const [connError, setConnError] = useState<string>("");
   const [selectedSymbol, setSelectedSymbol] = useState<string>("SOL-USDT-SWAP");
-  const [nodeInspect, setNodeInspect] = useState("TAP NODE TO INSPECT • 5m NEXT-SIGNAL");
+  const [nodeInspect, setNodeInspect] = useState("TAP NODE TO INSPECT • 24/7 SWARM");
   const [aiAdvice, setAiAdvice] = useState("Tap SCAN to query Groq AI on Railway.");
   const [openModal, setOpenModal] = useState<null | "keys" | "tg" | "settings">(null);
 
@@ -123,14 +125,14 @@ export default function App() {
   const [fSyms, setFSyms] = useState("SOL-USDT-SWAP,DOGE-USDT-SWAP,SUI-USDT-SWAP");
   const [fTf, setFTf] = useState("5m");
   const [fLev, setFLev] = useState(5);
-  const [fRev, setFRev] = useState(7.0);
+  const [fRev, setFRev] = useState(4.0);
   const [fAtr, setFAtr] = useState(14);
-  const [fExitMode, setFExitMode] = useState<ExitMode>("next_signal");
-  const [fEmergSl, setFEmergSl] = useState(12.0);
-  const [fInitSl, setFInitSl] = useState(3.0);
+  const [fExitMode, setFExitMode] = useState<ExitMode>("smart_hybrid");
+  const [fEmergSl, setFEmergSl] = useState(10.0);
+  const [fInitSl, setFInitSl] = useState(4.5);
   const [fMaxSl, setFMaxSl] = useState(6.0);
-  const [fBe, setFBe] = useState(2.0);
-  const [fTrail, setFTrail] = useState(3.5);
+  const [fBe, setFBe] = useState(2.5);
+  const [fTrail, setFTrail] = useState(3.0);
   const [fAlloc, setFAlloc] = useState(28);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -196,9 +198,9 @@ export default function App() {
     const m = st.marketData[sym];
     const pos = st.positions[sym];
     if (!m) return [];
-    const isNextSig = st.settings.exitMode === "next_signal";
+    const ex = st.settings.exitMode;
     return [
-      { id: "ZZ7", val: `${m.flipAtrDist.toFixed(1)}/${st.settings.revThreshMult}`, state: m.zzDir > 0 ? 1 : -1 },
+      { id: "ZZ", val: `${m.flipAtrDist.toFixed(1)}/${st.settings.revThreshMult}`, state: m.zzDir > 0 ? 1 : -1 },
       { id: "ATR", val: `${m.atrPct.toFixed(2)}%`, state: 0 },
       { id: "RSI", val: m.rsi.toFixed(1), state: m.rsi < 35 ? 1 : m.rsi > 65 ? -1 : 0 },
       { id: "EMA", val: m.ema21 > m.ema55 ? "BULL" : "BEAR", state: m.ema21 > m.ema55 ? 1 : -1 },
@@ -207,9 +209,9 @@ export default function App() {
       { id: "MOM", val: m.zzDir > 0 ? "UP" : "DN", state: m.zzDir > 0 ? 1 : -1 },
       { id: "SPR", val: `${m.spreadBps.toFixed(1)}bps`, state: m.spreadBps < 10 ? 1 : -1 },
       { id: "LEV", val: `${st.settings.leverage}x`, state: 0 },
-      { id: "EXIT", val: isNextSig ? "NEXT-SIG" : "TRAIL-SL", state: 1 },
-      { id: "SL", val: pos && pos.slPx > 0 ? pos.slPx.toFixed(3) : isNextSig && st.settings.emergencySlPct <= 0 ? "OFF" : "GUARD", state: pos ? 1 : 0 },
-      { id: "TF", val: st.settings.timeframe, state: 1 },
+      { id: "EXIT", val: ex === "smart_hybrid" ? "HYBRID" : ex === "next_signal" ? "NEXTSIG" : "TRAIL", state: 1 },
+      { id: "SL", val: pos && pos.slPx > 0 ? pos.slPx.toFixed(3) : "ARMED", state: pos ? 1 : 0 },
+      { id: "BE", val: pos?.beLocked ? "LOCKED" : `${st.settings.breakevenAtr}x`, state: pos?.beLocked ? 1 : 0 },
       { id: "GROQ", val: st.settings.useAi ? "ON" : "OFF", state: st.settings.useAi ? 1 : 0 },
       { id: "OKX", val: st.settings.mode.toUpperCase(), state: 1 },
       { id: "TG", val: st.settings.tgEnabled ? "ON" : "OFF", state: st.settings.tgEnabled ? 1 : 0 },
@@ -228,11 +230,20 @@ export default function App() {
         if (ctx) {
           const w = canvas.width, h = canvas.height, cx = w / 2, cy = h / 2;
           ctx.clearRect(0, 0, w, h);
-          [48, 86, 118].forEach((r, idx) => {
+
+          // Glowing backdrop aura
+          const grad = ctx.createRadialGradient(cx, cy, 12, cx, cy, 130);
+          grad.addColorStop(0, "rgba(168,85,247,0.22)");
+          grad.addColorStop(0.55, "rgba(25,227,245,0.08)");
+          grad.addColorStop(1, "rgba(5,8,15,0)");
+          ctx.fillStyle = grad;
+          ctx.fillRect(0, 0, w, h);
+
+          [44, 76, 106].forEach((r, idx) => {
             ctx.beginPath();
             ctx.arc(cx, cy, r, 0, Math.PI * 2);
-            ctx.strokeStyle = idx === 1 ? "rgba(168,85,247,0.22)" : "rgba(25,227,245,0.14)";
-            ctx.lineWidth = 1;
+            ctx.strokeStyle = idx === 1 ? "rgba(168,85,247,0.32)" : "rgba(25,227,245,0.18)";
+            ctx.lineWidth = 1.1;
             ctx.stroke();
           });
 
@@ -241,7 +252,7 @@ export default function App() {
           const m = st?.marketData[sym];
 
           rawNodes.forEach((n, idx) => {
-            const ring = idx % 2 === 0 ? 84 : 114;
+            const ring = idx % 2 === 0 ? 76 : 106;
             const angle = (idx / rawNodes.length) * Math.PI * 2 + t * 0.00025;
             const x = cx + Math.cos(angle) * ring;
             const y = cy + Math.sin(angle) * ring;
@@ -250,19 +261,20 @@ export default function App() {
             ctx.beginPath();
             ctx.moveTo(cx, cy);
             ctx.lineTo(x, y);
-            ctx.strokeStyle = n.state !== 0 ? col + "44" : "rgba(100,116,139,0.18)";
+            ctx.strokeStyle = n.state !== 0 ? col + "55" : "rgba(100,116,139,0.20)";
+            ctx.lineWidth = 1;
             ctx.stroke();
 
             ctx.beginPath();
             ctx.arc(x, y, 12, 0, Math.PI * 2);
-            ctx.fillStyle = "#080f1d";
+            ctx.fillStyle = "#070e1c";
             ctx.fill();
             ctx.strokeStyle = col;
-            ctx.lineWidth = 1.6;
+            ctx.lineWidth = 1.8;
             ctx.stroke();
 
-            ctx.fillStyle = "#cbd5e1";
-            ctx.font = "bold 8px monospace";
+            ctx.fillStyle = "#e2e8f0";
+            ctx.font = "bold 7.5px monospace";
             ctx.textAlign = "center";
             ctx.textBaseline = "middle";
             ctx.fillText(n.id, x, y);
@@ -270,15 +282,15 @@ export default function App() {
           });
 
           ctx.beginPath();
-          ctx.arc(cx, cy, 34, 0, Math.PI * 2);
+          ctx.arc(cx, cy, 33, 0, Math.PI * 2);
           ctx.fillStyle = "#040812";
           ctx.fill();
           ctx.strokeStyle = m ? (m.zzDir > 0 ? "#10b981" : "#f43f5e") : "#19e3f5";
-          ctx.lineWidth = 2;
+          ctx.lineWidth = 2.2;
           ctx.stroke();
 
           ctx.fillStyle = "#e2e8f0";
-          ctx.font = "bold 11px monospace";
+          ctx.font = "bold 10.5px monospace";
           ctx.textAlign = "center";
           ctx.fillText(m ? (m.zzDir > 0 ? "BULL LEG" : "BEAR LEG") : "5m CLOUD", cx, cy - 6);
           ctx.fillStyle = "#19e3f5";
@@ -295,12 +307,10 @@ export default function App() {
   const st = srv;
   const s = st?.settings;
   const isPaper = (s?.mode || "paper") === "paper";
-  const eq = st ? (isPaper ? st.paperEquity : st.liveEquity) : 0;
-  const avail = st
-    ? isPaper
-      ? Math.max(0, st.paperEquity - Object.values(st.positions).reduce((a, p) => a + p.marginUsed, 0))
-      : st.liveAvail
-    : 0;
+  const eq = st?.totalEquity ?? 1000;
+  const avail = st?.availBalance ?? 1000;
+  const totalPnl = st?.totalPnl ?? 0;
+  const totalPnlPct = st?.totalPnlPct ?? 0;
   const totalTrades = (st?.wins || 0) + (st?.losses || 0);
   const winRate = totalTrades ? Math.round(((st?.wins || 0) / totalTrades) * 100) : 0;
   const up = st?.uptimeSec || 0;
@@ -339,8 +349,8 @@ export default function App() {
       setFLev(s.leverage);
       setFRev(s.revThreshMult);
       setFAtr(s.atrLength);
-      setFExitMode(s.exitMode || "next_signal");
-      setFEmergSl(s.emergencySlPct ?? 12.0);
+      setFExitMode(s.exitMode || "smart_hybrid");
+      setFEmergSl(s.emergencySlPct ?? 10.0);
       setFInitSl(s.initialSlAtr);
       setFMaxSl(s.maxHardSlPct);
       setFBe(s.breakevenAtr);
@@ -360,7 +370,7 @@ export default function App() {
           <div>OKX <span className="astra-txt">Astra</span></div>
           <span className="badge mono">{shortSym}</span>
         </div>
-        <span className="badge mono">{s?.timeframe || "5m"} • {s?.leverage || 5}x • {s?.revThreshMult || 7}xATR</span>
+        <span className="badge mono">{s?.timeframe || "5m"} • {s?.leverage || 5}x • {s?.revThreshMult || 4}xATR</span>
       </div>
 
       <div className="substatus mono">
@@ -368,7 +378,7 @@ export default function App() {
         <span>RUN {hh}:{mm}:{ss}</span> •
         <span className={isPaper ? "pill-paper" : "pill-live"}>{(s?.mode || "PAPER").toUpperCase()}</span> •
         <span className={connStatus === "connected" ? "pill-on" : "neg-red"}>
-          {connStatus === "connected" ? "RAILWAY 24/7" : connStatus === "unset" ? "SET RAILWAY URL" : "OFFLINE"}
+          {connStatus === "connected" ? "RAILWAY 24/7" : connStatus === "unset" ? "SET URL" : "OFFLINE"}
         </span> •
         <span className={s?.useAi ? "pill-on" : "pill-off"}>{s?.useAi ? "GROQ AI" : "AI OFF"}</span> •
         <span className={s?.tgEnabled ? "pill-on" : "pill-off"}>{s?.tgEnabled ? "TG ON" : "TG OFF"}</span>
@@ -379,7 +389,7 @@ export default function App() {
           <div className="row">
             <div className="mono" style={{ fontSize: 12, color: "#fbbf24" }}>
               {connStatus === "unset"
-                ? "Tap 🔑 to enter your full Railway URL (https://...-853183c1....up.railway.app)."
+                ? "Tap 🔑 to enter your full Railway URL."
                 : `Railway unreachable: ${connError}`}
             </div>
             <button className="btn btn-cyan" onClick={openKeysModal}>Connect</button>
@@ -388,24 +398,24 @@ export default function App() {
       )}
 
       <div className="card">
-        <div className="row">
+        <div className="row" style={{ alignItems: "flex-start" }}>
           <div>
             <div className="equity-val mono">${eq.toFixed(2)}</div>
             <div className="mono" style={{ fontSize: 11, marginTop: 3 }}>
-              <span className={(st?.realizedPnl || 0) >= 0 ? "pos-green" : "neg-red"}>
-                {(st?.realizedPnl || 0) >= 0 ? "+" : ""}${(st?.realizedPnl || 0).toFixed(2)}
+              <span className={totalPnl >= 0 ? "pos-green" : "neg-red"}>
+                {totalPnl >= 0 ? "+" : ""}${totalPnl.toFixed(2)} ({totalPnlPct >= 0 ? "+" : ""}{totalPnlPct.toFixed(2)}%)
               </span>
               <span style={{ color: "var(--muted)", marginLeft: 8 }}>WIN <b style={{ color: "var(--text)" }}>{winRate}%</b></span>
               <span style={{ color: "var(--muted)", marginLeft: 8 }}>DD <b className="neg-red">{(st?.maxDdPct || 0).toFixed(2)}%</b></span>
             </div>
           </div>
           <div className="controls">
-            <button className="btn" onClick={() => apiCall("/api/pause", "POST", { paused: !st?.paused })}>
-              {st?.paused ? "▶ RUN" : "|| PAUSE"}
+            <button className="btn btn-sm" onClick={() => apiCall("/api/pause", "POST", { paused: !st?.paused })}>
+              {st?.paused ? "▶" : "||"}
             </button>
-            <button className="btn" onClick={openKeysModal}>🔑</button>
-            <button className="btn" onClick={openTgModal}>✈️</button>
-            <button className="btn" onClick={openSettingsModal}>⚙️</button>
+            <button className="btn btn-sm" onClick={openKeysModal}>🔑</button>
+            <button className="btn btn-sm" onClick={openTgModal}>✈️</button>
+            <button className="btn btn-sm" onClick={openSettingsModal}>⚙️</button>
           </div>
         </div>
       </div>
@@ -413,13 +423,20 @@ export default function App() {
       <div className="card">
         <div className="row" style={{ fontSize: 11 }}>
           <span className="mono" style={{ color: "var(--cyan)", fontWeight: 700 }}>
-            {s?.exitMode === "next_signal" ? "HOLD TILL NEXT SIGNAL" : "TRAILING SL MODE"} • 24/7
+            {s?.exitMode === "smart_hybrid"
+              ? "SMART HYBRID (BE + TRAIL)"
+              : s?.exitMode === "next_signal"
+              ? "HOLD TILL NEXT SIGNAL"
+              : "TRAILING SL MODE"}
           </span>
           <span className="mono" style={{ color: "var(--teal)", fontWeight: 700 }}>${avail.toFixed(2)} AVAIL</span>
         </div>
         <div className="row" style={{ marginTop: 8 }}>
-          <div className="mono" style={{ fontSize: 12, color: "var(--muted)" }}>
-            {s?.timeframe || "5m"} • AGAIG {s?.revThreshMult || 7}x ATR
+          <div className="mono" style={{ fontSize: 11, color: "var(--muted)" }}>
+            Unrealized:{" "}
+            <b className={(st?.unrealizedPnl || 0) >= 0 ? "pos-green" : "neg-red"}>
+              {(st?.unrealizedPnl || 0) >= 0 ? "+" : ""}${(st?.unrealizedPnl || 0).toFixed(2)}
+            </b>
           </div>
           <button
             className="btn btn-cyan"
@@ -488,7 +505,7 @@ export default function App() {
         </div>
         <div className="progress-wrap"><div className="progress-fill" style={{ width: `${m ? m.flipPct.toFixed(1) : 0}%` }} /></div>
         <div className="row mono" style={{ fontSize: 11, color: "var(--muted)" }}>
-          <span>FLIP {m ? m.flipAtrDist.toFixed(2) : "0.00"} / {(s?.revThreshMult || 7).toFixed(1)} ATR</span>
+          <span>FLIP {m ? m.flipAtrDist.toFixed(2) : "0.00"} / {(s?.revThreshMult || 4).toFixed(1)} ATR</span>
           <span>SPREAD {m ? m.spreadBps.toFixed(1) : "--"} bps</span>
         </div>
       </div>
@@ -503,8 +520,8 @@ export default function App() {
         <canvas
           ref={canvasRef}
           id="swarmCanvas"
-          width={380}
-          height={270}
+          width={360}
+          height={250}
           onClick={(ev) => {
             const canvas = canvasRef.current;
             if (!canvas) return;
@@ -548,12 +565,12 @@ export default function App() {
                   <span>Entry: {p.entryPx.toFixed(4)}</span>
                   <span>Mark: {curPx.toFixed(4)}</span>
                   <span className={uPnl >= 0 ? "pos-green" : "neg-red"}>
-                    {uPnl >= 0 ? "+" : ""}${uPnl.toFixed(2)} ({roe.toFixed(1)}%)
+                    {uPnl >= 0 ? "+" : ""}${uPnl.toFixed(2)} ({roe >= 0 ? "+" : ""}{roe.toFixed(1)}%)
                   </span>
                 </div>
                 <div className="row mono" style={{ fontSize: 11, marginTop: 4, color: "var(--cyan)" }}>
-                  <span>{p.slPx > 0 ? `Guard SL: ${p.slPx.toFixed(4)}` : "SL: OFF"}</span>
-                  <span>{s?.exitMode === "next_signal" ? "⏳ WAIT NEXT SIGNAL" : p.beLocked ? "🔒 BE LOCKED" : "🛡️ TSL ACTIVE"}</span>
+                  <span>{p.slPx > 0 ? `SL: ${p.slPx.toFixed(4)}` : "SL: OFF"}</span>
+                  <span>{p.beLocked ? "🔒 BE + TRAIL" : s?.exitMode === "next_signal" ? "⏳ NEXT SIGNAL" : "🛡️ HARD SL"}</span>
                 </div>
               </div>
             );
@@ -590,7 +607,7 @@ export default function App() {
           <div className="modal">
             <h3>🔑 Railway Server & API Keys</h3>
             <div className="field"><label>Railway Server URL</label><input type="text" placeholder="https://okx-ai-trader-pro-production-xxxx.up.railway.app" value={fUrl} onChange={(e) => setFUrl(e.target.value)} /></div>
-            <div className="field"><label>Server PIN (if ASTRA_PIN set on Railway)</label><input type="password" value={fPin} onChange={(e) => setFPin(e.target.value)} /></div>
+            <div className="field"><label>Server PIN (if ASTRA_PIN set)</label><input type="password" value={fPin} onChange={(e) => setFPin(e.target.value)} /></div>
             <div className="field">
               <label>Execution Mode (on Railway)</label>
               <select value={fMode} onChange={(e) => setFMode(e.target.value as TradeMode)}>
@@ -608,7 +625,7 @@ export default function App() {
               <label>Groq AI Confirmation</label>
               <select value={String(fUseAi)} onChange={(e) => setFUseAi(e.target.value === "true")}>
                 <option value="true">Enabled</option>
-                <option value="false">Disabled (Pure AGAIG 7x ATR)</option>
+                <option value="false">Disabled (Pure AGAIG)</option>
               </select>
             </div>
             <div className="row" style={{ marginTop: 12 }}>
@@ -676,7 +693,7 @@ export default function App() {
                 <label>Timeframe</label>
                 <select value={fTf} onChange={(e) => setFTf(e.target.value)}>
                   <option value="1m">1m</option>
-                  <option value="5m">5m (Default)</option>
+                  <option value="5m">5m (Recommended)</option>
                   <option value="15m">15m</option>
                   <option value="1H">1H</option>
                 </select>
@@ -690,13 +707,14 @@ export default function App() {
             <div className="field">
               <label>Exit Strategy</label>
               <select value={fExitMode} onChange={(e) => setFExitMode(e.target.value as ExitMode)}>
-                <option value="next_signal">Exit Till Next Signal (Hold Till 7x ATR Flip)</option>
-                <option value="trailing_sl">ATR Trailing Stop Loss + Break-Even</option>
+                <option value="smart_hybrid">Smart Hybrid (Flip + BE Lock + Profit Trail)</option>
+                <option value="next_signal">Exit Till Next Signal Only</option>
+                <option value="trailing_sl">Classic ATR Trailing Stop Loss</option>
               </select>
             </div>
             {fExitMode === "next_signal" ? (
               <div className="field">
-                <label>Emergency Crash Guard SL % (0 = Off, 12 = Safe 5x)</label>
+                <label>Emergency Crash Guard SL % (0 = Off, 10 = Safe 5x)</label>
                 <input type="number" step={1} min={0} max={18} value={fEmergSl} onChange={(e) => setFEmergSl(Number(e.target.value))} />
               </div>
             ) : (
@@ -713,6 +731,11 @@ export default function App() {
             )}
             <div className="field"><label>Margin Per Coin (%)</label><input type="number" min={5} max={32} value={fAlloc} onChange={(e) => setFAlloc(Number(e.target.value))} /></div>
             <div className="row" style={{ marginTop: 12 }}>
+              {isPaper && (
+                <button className="btn btn-danger" onClick={async () => { await apiCall("/api/reset-paper", "POST", {}); setOpenModal(null); }}>
+                  Reset $1k
+                </button>
+              )}
               <button className="btn" onClick={() => setOpenModal(null)}>Cancel</button>
               <button
                 className="btn btn-cyan"
@@ -744,17 +767,18 @@ body{margin:0;padding:env(safe-area-inset-top) 10px calc(18px + env(safe-area-in
 .row{display:flex;align-items:center;justify-content:space-between;gap:8px}
 .card{background:linear-gradient(180deg,rgba(16,25,44,.92) 0%,rgba(9,14,26,.96) 100%);border:1px solid var(--border);border-radius:14px;padding:12px;margin-bottom:10px;box-shadow:0 8px 24px rgba(0,0,0,.35)}
 .topbar{padding:8px 2px 6px}
-.brand{display:flex;align-items:center;gap:8px;font-weight:800;font-size:18px}
-.logo-ring{width:30px;height:30px;border-radius:50%;border:2px solid var(--cyan);display:grid;place-items:center;box-shadow:0 0 12px rgba(25,227,245,.35);color:var(--cyan);font-size:12px}
+.brand{display:flex;align-items:center;gap:7px;font-weight:800;font-size:17px}
+.logo-ring{width:28px;height:28px;border-radius:50%;border:2px solid var(--cyan);display:grid;place-items:center;box-shadow:0 0 12px rgba(25,227,245,.35);color:var(--cyan);font-size:11px}
 .astra-txt{color:var(--cyan)}
-.badge{background:rgba(25,227,245,.12);border:1px solid rgba(25,227,245,.35);color:var(--cyan);padding:3px 8px;border-radius:8px;font-size:11px;font-weight:700}
+.badge{background:rgba(25,227,245,.12);border:1px solid rgba(25,227,245,.35);color:var(--cyan);padding:3px 7px;border-radius:8px;font-size:10.5px;font-weight:700;white-space:nowrap}
 .substatus{font-size:11px;color:var(--muted);display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:4px 0 10px}
 .dot-live{width:7px;height:7px;border-radius:50%;background:var(--teal);display:inline-block;box-shadow:0 0 8px var(--teal)}
 .dot-paused{background:var(--amber);box-shadow:0 0 8px var(--amber)}
 .pill-live{color:var(--red);font-weight:700}.pill-paper{color:var(--cyan);font-weight:700}.pill-on{color:var(--teal);font-weight:700}.pill-off{color:var(--muted)}
-.equity-val{font-size:30px;font-weight:800;letter-spacing:-.5px}
-.controls{display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end}
-.btn{border:1px solid var(--border);background:var(--card2);color:var(--text);border-radius:10px;padding:8px 11px;font-weight:700;font-size:12px;cursor:pointer}
+.equity-val{font-size:28px;font-weight:800;letter-spacing:-.5px}
+.controls{display:flex;gap:5px;flex-wrap:nowrap;justify-content:flex-end;flex-shrink:0}
+.btn{border:1px solid var(--border);background:var(--card2);color:var(--text);border-radius:10px;padding:8px 10px;font-weight:700;font-size:12px;cursor:pointer}
+.btn-sm{padding:7px 9px;font-size:12px;min-width:34px}
 .btn-cyan{border-color:rgba(25,227,245,.45);color:var(--cyan);background:rgba(25,227,245,.1)}
 .btn-buy{border-color:rgba(16,185,129,.5);color:#34d399;background:rgba(16,185,129,.14);flex:1;padding:12px;font-size:13px}
 .btn-sell{border-color:rgba(244,63,94,.5);color:#fb7185;background:rgba(244,63,94,.14);flex:1;padding:12px;font-size:13px}
@@ -769,7 +793,7 @@ body{margin:0;padding:env(safe-area-inset-top) 10px calc(18px + env(safe-area-in
 .coin-sym{font-weight:800;font-size:12px}.coin-px{font-size:11px;color:var(--muted);margin-top:2px}
 .progress-wrap{width:100%;height:6px;background:#162238;border-radius:99px;overflow:hidden;margin:8px 0}
 .progress-fill{height:100%;background:linear-gradient(90deg,var(--cyan),var(--teal));transition:width .35s ease}
-canvas#swarmCanvas{width:100%;height:270px;display:block;background:radial-gradient(circle at center,rgba(25,227,245,.07) 0%,transparent 68%);border-radius:12px}
+canvas#swarmCanvas{width:100%;height:250px;display:block;border-radius:12px}
 .pos-card{background:rgba(15,23,42,.85);border:1px solid var(--border);border-radius:11px;padding:10px;margin-top:8px}
 .tag-long{color:var(--teal);font-weight:800}.tag-short{color:var(--red);font-weight:800}
 .log-box{max-height:170px;overflow-y:auto;font-size:11px;line-height:1.45;background:#04070d;border:1px solid var(--border);border-radius:10px;padding:8px;color:#94a3b8;white-space:pre-wrap}
