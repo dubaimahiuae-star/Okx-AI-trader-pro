@@ -3,7 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
-const PORT = Number(process.env.PORT || 3000);
+const PORT = Number(process.env.PORT || 8080);
 const OKX_BASE = "https://www.okx.com";
 const DATA_DIR = process.env.RAILWAY_VOLUME_MOUNT_PATH || ".";
 const STATE_FILE = path.join(DATA_DIR, "astra_state.json");
