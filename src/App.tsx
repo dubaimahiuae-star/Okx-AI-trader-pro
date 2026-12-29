@@ -63,11 +63,14 @@ interface ServerState {
   wins: number;
   losses: number;
   realizedPnl: number;
-  unrealizedPnl: number;
-  totalEquity: number;
-  availBalance: number;
-  totalPnl: number;
-  totalPnlPct: number;
+  unrealizedPnl?: number;
+  totalEquity?: number;
+  availBalance?: number;
+  totalPnl?: number;
+  totalPnlPct?: number;
+  paperEquity?: number;
+  liveEquity?: number;
+  liveAvail?: number;
   maxDdPct: number;
   marketData: Record<string, MarketSnapshot>;
   positions: Record<string, PositionTrack>;
@@ -83,7 +86,89 @@ interface SwarmNode {
   y: number;
 }
 
-export default function App() {
+const n = (v: unknown, d = 2): string => {
+  const num = Number(v);
+  return Number.isFinite(num) ? num.toFixed(d) : (0).toFixed(d);
+};
+
+const APP_CSS = `
+:root{--bg:#05080f;--card:#0b111e;--card2:#0f1729;--border:#1a2742;--cyan:#19e3f5;--teal:#10b981;--red:#f43f5e;--amber:#f59e0b;--purple:#a855f7;--text:#e2e8f0;--muted:#64748b}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{margin:0;padding:env(safe-area-inset-top) 10px calc(18px + env(safe-area-inset-bottom)) 10px;background:radial-gradient(circle at top center,#0c172b 0%,var(--bg) 55%);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,monospace;font-size:13px;overflow-x:hidden}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.row{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.card{background:linear-gradient(180deg,rgba(16,25,44,.92) 0%,rgba(9,14,26,.96) 100%);border:1px solid var(--border);border-radius:14px;padding:12px;margin-bottom:10px;box-shadow:0 8px 24px rgba(0,0,0,.35)}
+.topbar{padding:8px 2px 6px}
+.brand{display:flex;align-items:center;gap:7px;font-weight:800;font-size:17px}
+.logo-ring{width:28px;height:28px;border-radius:50%;border:2px solid var(--cyan);display:grid;place-items:center;box-shadow:0 0 12px rgba(25,227,245,.35);color:var(--cyan);font-size:11px}
+.astra-txt{color:var(--cyan)}
+.badge{background:rgba(25,227,245,.12);border:1px solid rgba(25,227,245,.35);color:var(--cyan);padding:3px 7px;border-radius:8px;font-size:10.5px;font-weight:700;white-space:nowrap}
+.substatus{font-size:11px;color:var(--muted);display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:4px 0 10px}
+.dot-live{width:7px;height:7px;border-radius:50%;background:var(--teal);display:inline-block;box-shadow:0 0 8px var(--teal)}
+.dot-paused{background:var(--amber);box-shadow:0 0 8px var(--amber)}
+.pill-live{color:var(--red);font-weight:700}.pill-paper{color:var(--cyan);font-weight:700}.pill-on{color:var(--teal);font-weight:700}.pill-off{color:var(--muted)}
+.equity-val{font-size:28px;font-weight:800;letter-spacing:-.5px}
+.controls{display:flex;gap:5px;flex-wrap:nowrap;justify-content:flex-end;flex-shrink:0}
+.btn{border:1px solid var(--border);background:var(--card2);color:var(--text);border-radius:10px;padding:8px 10px;font-weight:700;font-size:12px;cursor:pointer}
+.btn-sm{padding:7px 9px;font-size:12px;min-width:34px}
+.btn-cyan{border-color:rgba(25,227,245,.45);color:var(--cyan);background:rgba(25,227,245,.1)}
+.btn-buy{border-color:rgba(16,185,129,.5);color:#34d399;background:rgba(16,185,129,.14);flex:1;padding:12px;font-size:13px}
+.btn-sell{border-color:rgba(244,63,94,.5);color:#fb7185;background:rgba(244,63,94,.14);flex:1;padding:12px;font-size:13px}
+.btn-danger{border-color:rgba(244,63,94,.45);color:#fb7185;background:rgba(244,63,94,.1);padding:5px 9px;font-size:11px}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:10px}
+.stat-box{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:10px 12px}
+.stat-lbl{font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:.7px}
+.stat-num{font-size:20px;font-weight:800;margin-top:4px}
+.coin-tabs{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-bottom:10px}
+.coin-tab{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:8px 6px;text-align:center;cursor:pointer}
+.coin-tab.active{border-color:var(--cyan);background:rgba(25,227,245,.1)}
+.coin-sym{font-weight:800;font-size:12px}.coin-px{font-size:11px;color:var(--muted);margin-top:2px}
+.progress-wrap{width:100%;height:6px;background:#162238;border-radius:99px;overflow:hidden;margin:8px 0}
+.progress-fill{height:100%;background:linear-gradient(90deg,var(--cyan),var(--teal));transition:width .35s ease}
+canvas#swarmCanvas{width:100%;height:250px;display:block;border-radius:12px}
+.pos-card{background:rgba(15,23,42,.85);border:1px solid var(--border);border-radius:11px;padding:10px;margin-top:8px}
+.tag-long{color:var(--teal);font-weight:800}.tag-short{color:var(--red);font-weight:800}
+.log-box{max-height:170px;overflow-y:auto;font-size:11px;line-height:1.45;background:#04070d;border:1px solid var(--border);border-radius:10px;padding:8px;color:#94a3b8;white-space:pre-wrap}
+.modal-bg{position:fixed;inset:0;background:rgba(2,6,14,.82);backdrop-filter:blur(4px);display:flex;align-items:center;justify-content:center;padding:14px;z-index:50}
+.modal{width:100%;max-width:440px;max-height:88vh;overflow-y:auto;background:#0b1220;border:1px solid #233554;border-radius:16px;padding:16px}
+.modal h3{margin:0 0 12px;font-size:16px;color:var(--cyan)}
+.field{margin-bottom:10px}
+.field label{display:block;font-size:11px;color:var(--muted);margin-bottom:4px}
+.field input,.field select{width:100%;padding:9px 10px;border-radius:9px;background:#060b14;border:1px solid #223250;color:var(--text);font-size:13px}
+.pos-green{color:var(--teal)}.neg-red{color:var(--red)}
+`;
+
+class ErrorBoundary extends React.Component<{ children: React.ReactNode }, { error: string | null }> {
+  constructor(props: { children: React.ReactNode }) {
+    super(props);
+    this.state = { error: null };
+  }
+  static getDerivedStateFromError(err: Error) {
+    return { error: err?.message || String(err) };
+  }
+  render() {
+    if (this.state.error) {
+      return (
+        <div style={{ padding: 20, background: "#05080f", color: "#e2e8f0", minHeight: "100vh", fontFamily: "monospace" }}>
+          <h3 style={{ color: "#f43f5e" }}>UI Recovery Mode</h3>
+          <p style={{ fontSize: 12, color: "#94a3b8" }}>{this.state.error}</p>
+          <button
+            style={{ padding: "10px 14px", background: "#0f1729", color: "#19e3f5", border: "1px solid #19e3f5", borderRadius: 8 }}
+            onClick={() => {
+              localStorage.removeItem(CONN_STORAGE);
+              window.location.reload();
+            }}
+          >
+            Reset & Reload App
+          </button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+function AstraDashboard() {
   const [serverUrl, setServerUrl] = useState<string>(() => {
     try {
       const saved = JSON.parse(localStorage.getItem(CONN_STORAGE) || "{}");
@@ -165,8 +250,9 @@ export default function App() {
     if (!res.ok || !data.ok) throw new Error(data.error || `HTTP ${res.status}`);
     if (data.state) {
       setSrv(data.state);
-      if (!data.state.settings.symbols.includes(selSymRef.current)) {
-        setSelectedSymbol(data.state.settings.symbols[0]);
+      const syms = data.state?.settings?.symbols;
+      if (Array.isArray(syms) && syms.length && !syms.includes(selSymRef.current)) {
+        setSelectedSymbol(syms[0]);
       }
     }
     setConnStatus("connected");
@@ -183,7 +269,7 @@ export default function App() {
       await apiCall("/api/state", "GET");
     } catch (e: any) {
       setConnStatus("offline");
-      setConnError(e.message || "Unable to reach Railway server");
+      setConnError(e?.message || "Unable to reach Railway server");
     }
   }
 
@@ -194,28 +280,28 @@ export default function App() {
   }, [serverUrl, serverPin]);
 
   function buildNodes(st: ServerState | null, sym: string) {
-    if (!st) return [];
+    if (!st || !st.marketData) return [];
     const m = st.marketData[sym];
-    const pos = st.positions[sym];
+    const pos = st.positions?.[sym];
     if (!m) return [];
-    const ex = st.settings.exitMode;
+    const ex = st.settings?.exitMode || "smart_hybrid";
     return [
-      { id: "ZZ", val: `${m.flipAtrDist.toFixed(1)}/${st.settings.revThreshMult}`, state: m.zzDir > 0 ? 1 : -1 },
-      { id: "ATR", val: `${m.atrPct.toFixed(2)}%`, state: 0 },
-      { id: "RSI", val: m.rsi.toFixed(1), state: m.rsi < 35 ? 1 : m.rsi > 65 ? -1 : 0 },
-      { id: "EMA", val: m.ema21 > m.ema55 ? "BULL" : "BEAR", state: m.ema21 > m.ema55 ? 1 : -1 },
-      { id: "E50", val: m.close > m.ema55 ? "ABV" : "BLW", state: m.close > m.ema55 ? 1 : -1 },
-      { id: "VOL", val: `${m.volRatio.toFixed(2)}x`, state: m.volRatio > 1.2 ? 1 : 0 },
-      { id: "MOM", val: m.zzDir > 0 ? "UP" : "DN", state: m.zzDir > 0 ? 1 : -1 },
-      { id: "SPR", val: `${m.spreadBps.toFixed(1)}bps`, state: m.spreadBps < 10 ? 1 : -1 },
-      { id: "LEV", val: `${st.settings.leverage}x`, state: 0 },
+      { id: "ZZ", val: `${n(m.flipAtrDist, 1)}/${n(st.settings?.revThreshMult || 4, 1)}`, state: (m.zzDir || 1) > 0 ? 1 : -1 },
+      { id: "ATR", val: `${n(m.atrPct, 2)}%`, state: 0 },
+      { id: "RSI", val: n(m.rsi, 1), state: (m.rsi || 50) < 35 ? 1 : (m.rsi || 50) > 65 ? -1 : 0 },
+      { id: "EMA", val: (m.ema21 || 0) > (m.ema55 || 0) ? "BULL" : "BEAR", state: (m.ema21 || 0) > (m.ema55 || 0) ? 1 : -1 },
+      { id: "E50", val: (m.close || 0) > (m.ema55 || 0) ? "ABV" : "BLW", state: (m.close || 0) > (m.ema55 || 0) ? 1 : -1 },
+      { id: "VOL", val: `${n(m.volRatio, 2)}x`, state: (m.volRatio || 0) > 1.2 ? 1 : 0 },
+      { id: "MOM", val: (m.zzDir || 1) > 0 ? "UP" : "DN", state: (m.zzDir || 1) > 0 ? 1 : -1 },
+      { id: "SPR", val: `${n(m.spreadBps, 1)}bps`, state: (m.spreadBps || 0) < 10 ? 1 : -1 },
+      { id: "LEV", val: `${st.settings?.leverage || 5}x`, state: 0 },
       { id: "EXIT", val: ex === "smart_hybrid" ? "HYBRID" : ex === "next_signal" ? "NEXTSIG" : "TRAIL", state: 1 },
-      { id: "SL", val: pos && pos.slPx > 0 ? pos.slPx.toFixed(3) : "ARMED", state: pos ? 1 : 0 },
-      { id: "BE", val: pos?.beLocked ? "LOCKED" : `${st.settings.breakevenAtr}x`, state: pos?.beLocked ? 1 : 0 },
-      { id: "GROQ", val: st.settings.useAi ? "ON" : "OFF", state: st.settings.useAi ? 1 : 0 },
-      { id: "OKX", val: st.settings.mode.toUpperCase(), state: 1 },
-      { id: "TG", val: st.settings.tgEnabled ? "ON" : "OFF", state: st.settings.tgEnabled ? 1 : 0 },
-      { id: "POS", val: `${Object.keys(st.positions).length}/3`, state: Object.keys(st.positions).length ? 1 : 0 },
+      { id: "SL", val: pos && Number(pos.slPx) > 0 ? n(pos.slPx, 3) : "ARMED", state: pos ? 1 : 0 },
+      { id: "BE", val: pos?.beLocked ? "LOCKED" : `${n(st.settings?.breakevenAtr || 2.5, 1)}x`, state: pos?.beLocked ? 1 : 0 },
+      { id: "GROQ", val: st.settings?.useAi ? "ON" : "OFF", state: st.settings?.useAi ? 1 : 0 },
+      { id: "OKX", val: (st.settings?.mode || "paper").toUpperCase(), state: 1 },
+      { id: "TG", val: st.settings?.tgEnabled ? "ON" : "OFF", state: st.settings?.tgEnabled ? 1 : 0 },
+      { id: "POS", val: `${Object.keys(st.positions || {}).length}/3`, state: Object.keys(st.positions || {}).length ? 1 : 0 },
     ];
   }
 
@@ -231,7 +317,6 @@ export default function App() {
           const w = canvas.width, h = canvas.height, cx = w / 2, cy = h / 2;
           ctx.clearRect(0, 0, w, h);
 
-          // Glowing backdrop aura
           const grad = ctx.createRadialGradient(cx, cy, 12, cx, cy, 130);
           grad.addColorStop(0, "rgba(168,85,247,0.22)");
           grad.addColorStop(0.55, "rgba(25,227,245,0.08)");
@@ -249,19 +334,19 @@ export default function App() {
 
           const rawNodes = buildNodes(st, sym);
           nodesRef.current = [];
-          const m = st?.marketData[sym];
+          const m = st?.marketData?.[sym];
 
-          rawNodes.forEach((n, idx) => {
+          rawNodes.forEach((node, idx) => {
             const ring = idx % 2 === 0 ? 76 : 106;
             const angle = (idx / rawNodes.length) * Math.PI * 2 + t * 0.00025;
             const x = cx + Math.cos(angle) * ring;
             const y = cy + Math.sin(angle) * ring;
-            const col = n.state > 0 ? "#10b981" : n.state < 0 ? "#f43f5e" : "#64748b";
+            const col = node.state > 0 ? "#10b981" : node.state < 0 ? "#f43f5e" : "#64748b";
 
             ctx.beginPath();
             ctx.moveTo(cx, cy);
             ctx.lineTo(x, y);
-            ctx.strokeStyle = n.state !== 0 ? col + "55" : "rgba(100,116,139,0.20)";
+            ctx.strokeStyle = node.state !== 0 ? col + "55" : "rgba(100,116,139,0.20)";
             ctx.lineWidth = 1;
             ctx.stroke();
 
@@ -277,25 +362,25 @@ export default function App() {
             ctx.font = "bold 7.5px monospace";
             ctx.textAlign = "center";
             ctx.textBaseline = "middle";
-            ctx.fillText(n.id, x, y);
-            nodesRef.current.push({ ...n, x, y });
+            ctx.fillText(node.id, x, y);
+            nodesRef.current.push({ ...node, x, y });
           });
 
           ctx.beginPath();
           ctx.arc(cx, cy, 33, 0, Math.PI * 2);
           ctx.fillStyle = "#040812";
           ctx.fill();
-          ctx.strokeStyle = m ? (m.zzDir > 0 ? "#10b981" : "#f43f5e") : "#19e3f5";
+          ctx.strokeStyle = m ? ((m.zzDir || 1) > 0 ? "#10b981" : "#f43f5e") : "#19e3f5";
           ctx.lineWidth = 2.2;
           ctx.stroke();
 
           ctx.fillStyle = "#e2e8f0";
           ctx.font = "bold 10.5px monospace";
           ctx.textAlign = "center";
-          ctx.fillText(m ? (m.zzDir > 0 ? "BULL LEG" : "BEAR LEG") : "5m CLOUD", cx, cy - 6);
+          ctx.fillText(m ? ((m.zzDir || 1) > 0 ? "BULL LEG" : "BEAR LEG") : "5m CLOUD", cx, cy - 6);
           ctx.fillStyle = "#19e3f5";
           ctx.font = "bold 10px monospace";
-          ctx.fillText(m ? `${m.flipPct.toFixed(0)}% FLIP` : "--", cx, cy + 10);
+          ctx.fillText(m ? `${n(m.flipPct, 0)}% FLIP` : "--", cx, cy + 10);
         }
       }
       rafId = requestAnimationFrame(draw);
@@ -307,55 +392,57 @@ export default function App() {
   const st = srv;
   const s = st?.settings;
   const isPaper = (s?.mode || "paper") === "paper";
-  const eq = st?.totalEquity ?? 1000;
-  const avail = st?.availBalance ?? 1000;
-  const totalPnl = st?.totalPnl ?? 0;
-  const totalPnlPct = st?.totalPnlPct ?? 0;
-  const totalTrades = (st?.wins || 0) + (st?.losses || 0);
-  const winRate = totalTrades ? Math.round(((st?.wins || 0) / totalTrades) * 100) : 0;
-  const up = st?.uptimeSec || 0;
+  const eq = Number(st?.totalEquity ?? (isPaper ? st?.paperEquity : st?.liveEquity) ?? 1000);
+  const avail = Number(st?.availBalance ?? st?.liveAvail ?? eq);
+  const totalPnl = Number(st?.totalPnl ?? st?.realizedPnl ?? 0);
+  const totalPnlPct = Number(st?.totalPnlPct ?? 0);
+  const totalTrades = Number(st?.wins || 0) + Number(st?.losses || 0);
+  const winRate = totalTrades ? Math.round((Number(st?.wins || 0) / totalTrades) * 100) : 0;
+  const up = Number(st?.uptimeSec || 0);
   const hh = String(Math.floor(up / 3600)).padStart(2, "0");
   const mm = String(Math.floor((up % 3600) / 60)).padStart(2, "0");
   const ss = String(up % 60).padStart(2, "0");
 
   const shortSym = selectedSymbol.replace("-SWAP", "");
   const shortBase = shortSym.split("-")[0];
-  const m = st?.marketData[selectedSymbol];
+  const m = st?.marketData?.[selectedSymbol];
   const nodes = buildNodes(st, selectedSymbol);
-  const bulls = nodes.filter((n) => n.state > 0).length;
-  const bears = nodes.filter((n) => n.state < 0).length;
+  const bulls = nodes.filter((nd) => nd.state > 0).length;
+  const bears = nodes.filter((nd) => nd.state < 0).length;
   const neut = Math.max(0, 16 - bulls - bears);
+  const symList = Array.isArray(s?.symbols) && s.symbols.length ? s.symbols : ["SOL-USDT-SWAP", "DOGE-USDT-SWAP", "SUI-USDT-SWAP"];
+  const posList = Object.values(st?.positions || {});
 
   function openKeysModal() {
     setFUrl(serverUrl);
     setFPin(serverPin);
     if (s) {
       setFMode(s.mode);
-      setFGroqModel(s.groqModel);
-      setFUseAi(s.useAi);
+      setFGroqModel(s.groqModel || "openai/gpt-oss-20b");
+      setFUseAi(Boolean(s.useAi));
     }
     setOpenModal("keys");
   }
 
   function openTgModal() {
-    if (s) setFTgOn(s.tgEnabled);
+    if (s) setFTgOn(Boolean(s.tgEnabled));
     setOpenModal("tg");
   }
 
   function openSettingsModal() {
     if (s) {
-      setFSyms(s.symbols.join(","));
-      setFTf(s.timeframe);
-      setFLev(s.leverage);
-      setFRev(s.revThreshMult);
-      setFAtr(s.atrLength);
+      setFSyms(symList.join(","));
+      setFTf(s.timeframe || "5m");
+      setFLev(Number(s.leverage || 5));
+      setFRev(Number(s.revThreshMult || 4.0));
+      setFAtr(Number(s.atrLength || 14));
       setFExitMode(s.exitMode || "smart_hybrid");
-      setFEmergSl(s.emergencySlPct ?? 10.0);
-      setFInitSl(s.initialSlAtr);
-      setFMaxSl(s.maxHardSlPct);
-      setFBe(s.breakevenAtr);
-      setFTrail(s.trailAtr);
-      setFAlloc(s.allocPct);
+      setFEmergSl(Number(s.emergencySlPct ?? 10.0));
+      setFInitSl(Number(s.initialSlAtr || 4.5));
+      setFMaxSl(Number(s.maxHardSlPct || 6.0));
+      setFBe(Number(s.breakevenAtr || 2.5));
+      setFTrail(Number(s.trailAtr || 3.0));
+      setFAlloc(Number(s.allocPct || 28));
     }
     setOpenModal("settings");
   }
@@ -370,7 +457,7 @@ export default function App() {
           <div>OKX <span className="astra-txt">Astra</span></div>
           <span className="badge mono">{shortSym}</span>
         </div>
-        <span className="badge mono">{s?.timeframe || "5m"} • {s?.leverage || 5}x • {s?.revThreshMult || 4}xATR</span>
+        <span className="badge mono">{s?.timeframe || "5m"} • {s?.leverage || 5}x • {n(s?.revThreshMult || 4, 1)}xATR</span>
       </div>
 
       <div className="substatus mono">
@@ -388,9 +475,7 @@ export default function App() {
         <div className="card" style={{ borderColor: "#f59e0b" }}>
           <div className="row">
             <div className="mono" style={{ fontSize: 12, color: "#fbbf24" }}>
-              {connStatus === "unset"
-                ? "Tap 🔑 to enter your full Railway URL."
-                : `Railway unreachable: ${connError}`}
+              {connStatus === "unset" ? "Tap 🔑 to enter your full Railway URL." : `Railway unreachable: ${connError}`}
             </div>
             <button className="btn btn-cyan" onClick={openKeysModal}>Connect</button>
           </div>
@@ -400,13 +485,13 @@ export default function App() {
       <div className="card">
         <div className="row" style={{ alignItems: "flex-start" }}>
           <div>
-            <div className="equity-val mono">${eq.toFixed(2)}</div>
+            <div className="equity-val mono">${n(eq, 2)}</div>
             <div className="mono" style={{ fontSize: 11, marginTop: 3 }}>
               <span className={totalPnl >= 0 ? "pos-green" : "neg-red"}>
-                {totalPnl >= 0 ? "+" : ""}${totalPnl.toFixed(2)} ({totalPnlPct >= 0 ? "+" : ""}{totalPnlPct.toFixed(2)}%)
+                {totalPnl >= 0 ? "+" : ""}${n(totalPnl, 2)} ({totalPnlPct >= 0 ? "+" : ""}{n(totalPnlPct, 2)}%)
               </span>
               <span style={{ color: "var(--muted)", marginLeft: 8 }}>WIN <b style={{ color: "var(--text)" }}>{winRate}%</b></span>
-              <span style={{ color: "var(--muted)", marginLeft: 8 }}>DD <b className="neg-red">{(st?.maxDdPct || 0).toFixed(2)}%</b></span>
+              <span style={{ color: "var(--muted)", marginLeft: 8 }}>DD <b className="neg-red">{n(st?.maxDdPct, 2)}%</b></span>
             </div>
           </div>
           <div className="controls">
@@ -429,13 +514,13 @@ export default function App() {
               ? "HOLD TILL NEXT SIGNAL"
               : "TRAILING SL MODE"}
           </span>
-          <span className="mono" style={{ color: "var(--teal)", fontWeight: 700 }}>${avail.toFixed(2)} AVAIL</span>
+          <span className="mono" style={{ color: "var(--teal)", fontWeight: 700 }}>${n(avail, 2)} AVAIL</span>
         </div>
         <div className="row" style={{ marginTop: 8 }}>
           <div className="mono" style={{ fontSize: 11, color: "var(--muted)" }}>
             Unrealized:{" "}
-            <b className={(st?.unrealizedPnl || 0) >= 0 ? "pos-green" : "neg-red"}>
-              {(st?.unrealizedPnl || 0) >= 0 ? "+" : ""}${(st?.unrealizedPnl || 0).toFixed(2)}
+            <b className={Number(st?.unrealizedPnl || 0) >= 0 ? "pos-green" : "neg-red"}>
+              {Number(st?.unrealizedPnl || 0) >= 0 ? "+" : ""}${n(st?.unrealizedPnl, 2)}
             </b>
           </div>
           <button
@@ -446,7 +531,7 @@ export default function App() {
                 const res = await apiCall("/api/scan", "POST", { symbol: selectedSymbol });
                 if (res?.ai) setAiAdvice(`Groq (${res.ai.confidence}%): ${res.ai.reason}`);
               } catch (e: any) {
-                setAiAdvice(`Scan failed: ${e.message}`);
+                setAiAdvice(`Scan failed: ${e?.message || "error"}`);
               }
             }}
           >
@@ -456,32 +541,32 @@ export default function App() {
       </div>
 
       <div className="grid2">
-        <div className="stat-box"><div className="stat-lbl">Scans (24/7)</div><div className="stat-num mono">{(st?.scans || 0).toLocaleString()}</div></div>
+        <div className="stat-box"><div className="stat-lbl">Scans (24/7)</div><div className="stat-num mono">{Number(st?.scans || 0).toLocaleString()}</div></div>
         <div className="stat-box">
           <div className="stat-lbl">Trades</div>
           <div className="stat-num mono"><span className="pos-green">{totalTrades}</span> <span style={{ fontSize: 12, color: "var(--muted)" }}>{st?.wins || 0}W/{st?.losses || 0}L</span></div>
         </div>
         <div className="stat-box">
           <div className="stat-lbl">Open Pos (Steady 3)</div>
-          <div className="stat-num mono"><span style={{ color: "var(--purple)" }}>{Object.keys(st?.positions || {}).length}</span><span style={{ color: "var(--muted)", fontSize: 14 }}> / 3</span></div>
+          <div className="stat-num mono"><span style={{ color: "var(--purple)" }}>{posList.length}</span><span style={{ color: "var(--muted)", fontSize: 14 }}> / 3</span></div>
         </div>
         <div className="stat-box">
           <div className="stat-lbl">Realized P&L</div>
-          <div className={`stat-num mono ${(st?.realizedPnl || 0) >= 0 ? "pos-green" : "neg-red"}`}>
-            {(st?.realizedPnl || 0) >= 0 ? "+" : ""}${(st?.realizedPnl || 0).toFixed(2)}
+          <div className={`stat-num mono ${Number(st?.realizedPnl || 0) >= 0 ? "pos-green" : "neg-red"}`}>
+            {Number(st?.realizedPnl || 0) >= 0 ? "+" : ""}${n(st?.realizedPnl, 2)}
           </div>
         </div>
       </div>
 
       <div className="coin-tabs">
-        {(s?.symbols || ["SOL-USDT-SWAP", "DOGE-USDT-SWAP", "SUI-USDT-SWAP"]).map((sym) => {
-          const md = st?.marketData[sym];
+        {symList.map((sym) => {
+          const md = st?.marketData?.[sym];
           const active = sym === selectedSymbol ? "active" : "";
           const base = sym.split("-")[0];
           return (
             <div key={sym} className={`coin-tab ${active}`} onClick={() => setSelectedSymbol(sym)}>
-              <div className="coin-sym">{base} {st?.positions[sym] ? "•" : ""}</div>
-              <div className="coin-px mono">{md ? md.lastPx.toFixed(4) : "..."}</div>
+              <div className="coin-sym">{base} {st?.positions?.[sym] ? "•" : ""}</div>
+              <div className="coin-px mono">{md ? n(md.lastPx, 4) : "..."}</div>
             </div>
           );
         })}
@@ -493,20 +578,20 @@ export default function App() {
           <span className="mono" style={{ fontSize: 11, color: "var(--cyan)" }}>AGAIG v3.8.1 Quant</span>
         </div>
         <div className="row" style={{ marginTop: 4 }}>
-          <div style={{ fontSize: 17, fontWeight: 800 }}>{m ? (m.ema21 > m.ema55 ? "Uptrend" : "Downtrend") : "Waiting for Railway..."}</div>
+          <div style={{ fontSize: 17, fontWeight: 800 }}>{m ? ((m.ema21 || 0) > (m.ema55 || 0) ? "Uptrend" : "Downtrend") : "Waiting for Railway..."}</div>
           <div className="mono" style={{ fontSize: 12, color: "var(--cyan)" }}>
-            {m ? (m.zzDir > 0 ? "UP-LEG (Watch Bear)" : "DOWN-LEG (Watch Bull)") : "--"}
+            {m ? ((m.zzDir || 1) > 0 ? "UP-LEG (Watch Bear)" : "DOWN-LEG (Watch Bull)") : "--"}
           </div>
         </div>
         <div className="row mono" style={{ fontSize: 11, color: "#cbd5e1", marginTop: 6 }}>
-          <span>RSI <b>{m ? m.rsi.toFixed(1) : "--"}</b></span>
-          <span>ATR <b>{m ? `${m.atrPct.toFixed(2)}%` : "--"}</b></span>
-          <span>VOL <b>{m ? `${m.volRatio.toFixed(2)}x` : "--"}</b></span>
+          <span>RSI <b>{m ? n(m.rsi, 1) : "--"}</b></span>
+          <span>ATR <b>{m ? `${n(m.atrPct, 2)}%` : "--"}</b></span>
+          <span>VOL <b>{m ? `${n(m.volRatio, 2)}x` : "--"}</b></span>
         </div>
-        <div className="progress-wrap"><div className="progress-fill" style={{ width: `${m ? m.flipPct.toFixed(1) : 0}%` }} /></div>
+        <div className="progress-wrap"><div className="progress-fill" style={{ width: `${m ? n(m.flipPct, 1) : 0}%` }} /></div>
         <div className="row mono" style={{ fontSize: 11, color: "var(--muted)" }}>
-          <span>FLIP {m ? m.flipAtrDist.toFixed(2) : "0.00"} / {(s?.revThreshMult || 4).toFixed(1)} ATR</span>
-          <span>SPREAD {m ? m.spreadBps.toFixed(1) : "--"} bps</span>
+          <span>FLIP {m ? n(m.flipAtrDist, 2) : "0.00"} / {n(s?.revThreshMult || 4, 1)} ATR</span>
+          <span>SPREAD {m ? n(m.spreadBps, 1) : "--"} bps</span>
         </div>
       </div>
 
@@ -515,7 +600,7 @@ export default function App() {
           <span style={{ color: "var(--cyan)", fontWeight: 700 }}>
             CHROMA SWARM <span style={{ color: "var(--text)", marginLeft: 6 }}>{m ? `${bulls}B / ${bears}S / ${neut}N` : "--"}</span>
           </span>
-          <span style={{ color: "var(--teal)", fontWeight: 700 }}>{m ? `${shortBase}/USDT ${m.lastPx.toFixed(4)}` : "--"}</span>
+          <span style={{ color: "var(--teal)", fontWeight: 700 }}>{m ? `${shortBase}/USDT ${n(m.lastPx, 4)}` : "--"}</span>
         </div>
         <canvas
           ref={canvasRef}
@@ -528,7 +613,7 @@ export default function App() {
             const rect = canvas.getBoundingClientRect();
             const x = (ev.clientX - rect.left) * (canvas.width / rect.width);
             const y = (ev.clientY - rect.top) * (canvas.height / rect.height);
-            const hit = nodesRef.current.find((n) => Math.hypot(n.x - x, n.y - y) < 20);
+            const hit = nodesRef.current.find((nd) => Math.hypot(nd.x - x, nd.y - y) < 20);
             if (hit) setNodeInspect(`NODE ${hit.id}: ${hit.val}`);
           }}
         />
@@ -543,33 +628,33 @@ export default function App() {
           <span className="mono" style={{ fontSize: 11, color: "var(--cyan)", fontWeight: 700 }}>ACTIVE POSITIONS</span>
           <button className="btn btn-danger" onClick={() => apiCall("/api/close", "POST", { all: true })}>CLOSE ALL</button>
         </div>
-        {Object.values(st?.positions || {}).length === 0 ? (
+        {posList.length === 0 ? (
           <div style={{ marginTop: 6, color: "var(--muted)", fontSize: 12 }}>
             No active positions. Scanning 3 steady pairs on {s?.timeframe || "5m"} 24/7...
           </div>
         ) : (
-          Object.values(st!.positions).map((p) => {
-            const curPx = st?.marketData[p.instId]?.lastPx || p.entryPx;
+          posList.map((p) => {
+            const curPx = Number(st?.marketData?.[p.instId]?.lastPx || p.entryPx || 0);
             const dir = p.side === "long" ? 1 : -1;
-            const uPnl = dir * (curPx - p.entryPx) * p.sz * p.ctVal;
-            const roe = p.marginUsed > 0 ? (uPnl / p.marginUsed) * 100 : 0;
+            const uPnl = dir * (curPx - Number(p.entryPx || 0)) * Number(p.sz || 0) * Number(p.ctVal || 1);
+            const roe = Number(p.marginUsed || 0) > 0 ? (uPnl / Number(p.marginUsed)) * 100 : 0;
             return (
               <div key={p.instId} className="pos-card">
                 <div className="row">
                   <span>
-                    <b className={p.side === "long" ? "tag-long" : "tag-short"}>{p.side.toUpperCase()}</b> <b>{p.instId}</b> ({s?.leverage || 5}x)
+                    <b className={p.side === "long" ? "tag-long" : "tag-short"}>{(p.side || "long").toUpperCase()}</b> <b>{p.instId}</b> ({s?.leverage || 5}x)
                   </span>
                   <button className="btn btn-danger" onClick={() => apiCall("/api/close", "POST", { symbol: p.instId })}>CLOSE</button>
                 </div>
                 <div className="row mono" style={{ fontSize: 11, marginTop: 5 }}>
-                  <span>Entry: {p.entryPx.toFixed(4)}</span>
-                  <span>Mark: {curPx.toFixed(4)}</span>
+                  <span>Entry: {n(p.entryPx, 4)}</span>
+                  <span>Mark: {n(curPx, 4)}</span>
                   <span className={uPnl >= 0 ? "pos-green" : "neg-red"}>
-                    {uPnl >= 0 ? "+" : ""}${uPnl.toFixed(2)} ({roe >= 0 ? "+" : ""}{roe.toFixed(1)}%)
+                    {uPnl >= 0 ? "+" : ""}${n(uPnl, 2)} ({roe >= 0 ? "+" : ""}{n(roe, 1)}%)
                   </span>
                 </div>
                 <div className="row mono" style={{ fontSize: 11, marginTop: 4, color: "var(--cyan)" }}>
-                  <span>{p.slPx > 0 ? `SL: ${p.slPx.toFixed(4)}` : "SL: OFF"}</span>
+                  <span>{Number(p.slPx) > 0 ? `SL: ${n(p.slPx, 4)}` : "SL: OFF"}</span>
                   <span>{p.beLocked ? "🔒 BE + TRAIL" : s?.exitMode === "next_signal" ? "⏳ NEXT SIGNAL" : "🛡️ HARD SL"}</span>
                 </div>
               </div>
@@ -759,49 +844,10 @@ export default function App() {
   );
 }
 
-const APP_CSS = `
-:root{--bg:#05080f;--card:#0b111e;--card2:#0f1729;--border:#1a2742;--cyan:#19e3f5;--teal:#10b981;--red:#f43f5e;--amber:#f59e0b;--purple:#a855f7;--text:#e2e8f0;--muted:#64748b}
-*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
-body{margin:0;padding:env(safe-area-inset-top) 10px calc(18px + env(safe-area-inset-bottom)) 10px;background:radial-gradient(circle at top center,#0c172b 0%,var(--bg) 55%);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,monospace;font-size:13px;overflow-x:hidden}
-.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
-.row{display:flex;align-items:center;justify-content:space-between;gap:8px}
-.card{background:linear-gradient(180deg,rgba(16,25,44,.92) 0%,rgba(9,14,26,.96) 100%);border:1px solid var(--border);border-radius:14px;padding:12px;margin-bottom:10px;box-shadow:0 8px 24px rgba(0,0,0,.35)}
-.topbar{padding:8px 2px 6px}
-.brand{display:flex;align-items:center;gap:7px;font-weight:800;font-size:17px}
-.logo-ring{width:28px;height:28px;border-radius:50%;border:2px solid var(--cyan);display:grid;place-items:center;box-shadow:0 0 12px rgba(25,227,245,.35);color:var(--cyan);font-size:11px}
-.astra-txt{color:var(--cyan)}
-.badge{background:rgba(25,227,245,.12);border:1px solid rgba(25,227,245,.35);color:var(--cyan);padding:3px 7px;border-radius:8px;font-size:10.5px;font-weight:700;white-space:nowrap}
-.substatus{font-size:11px;color:var(--muted);display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:4px 0 10px}
-.dot-live{width:7px;height:7px;border-radius:50%;background:var(--teal);display:inline-block;box-shadow:0 0 8px var(--teal)}
-.dot-paused{background:var(--amber);box-shadow:0 0 8px var(--amber)}
-.pill-live{color:var(--red);font-weight:700}.pill-paper{color:var(--cyan);font-weight:700}.pill-on{color:var(--teal);font-weight:700}.pill-off{color:var(--muted)}
-.equity-val{font-size:28px;font-weight:800;letter-spacing:-.5px}
-.controls{display:flex;gap:5px;flex-wrap:nowrap;justify-content:flex-end;flex-shrink:0}
-.btn{border:1px solid var(--border);background:var(--card2);color:var(--text);border-radius:10px;padding:8px 10px;font-weight:700;font-size:12px;cursor:pointer}
-.btn-sm{padding:7px 9px;font-size:12px;min-width:34px}
-.btn-cyan{border-color:rgba(25,227,245,.45);color:var(--cyan);background:rgba(25,227,245,.1)}
-.btn-buy{border-color:rgba(16,185,129,.5);color:#34d399;background:rgba(16,185,129,.14);flex:1;padding:12px;font-size:13px}
-.btn-sell{border-color:rgba(244,63,94,.5);color:#fb7185;background:rgba(244,63,94,.14);flex:1;padding:12px;font-size:13px}
-.btn-danger{border-color:rgba(244,63,94,.45);color:#fb7185;background:rgba(244,63,94,.1);padding:5px 9px;font-size:11px}
-.grid2{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:10px}
-.stat-box{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:10px 12px}
-.stat-lbl{font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:.7px}
-.stat-num{font-size:20px;font-weight:800;margin-top:4px}
-.coin-tabs{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-bottom:10px}
-.coin-tab{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:8px 6px;text-align:center;cursor:pointer}
-.coin-tab.active{border-color:var(--cyan);background:rgba(25,227,245,.1)}
-.coin-sym{font-weight:800;font-size:12px}.coin-px{font-size:11px;color:var(--muted);margin-top:2px}
-.progress-wrap{width:100%;height:6px;background:#162238;border-radius:99px;overflow:hidden;margin:8px 0}
-.progress-fill{height:100%;background:linear-gradient(90deg,var(--cyan),var(--teal));transition:width .35s ease}
-canvas#swarmCanvas{width:100%;height:250px;display:block;border-radius:12px}
-.pos-card{background:rgba(15,23,42,.85);border:1px solid var(--border);border-radius:11px;padding:10px;margin-top:8px}
-.tag-long{color:var(--teal);font-weight:800}.tag-short{color:var(--red);font-weight:800}
-.log-box{max-height:170px;overflow-y:auto;font-size:11px;line-height:1.45;background:#04070d;border:1px solid var(--border);border-radius:10px;padding:8px;color:#94a3b8;white-space:pre-wrap}
-.modal-bg{position:fixed;inset:0;background:rgba(2,6,14,.82);backdrop-filter:blur(4px);display:flex;align-items:center;justify-content:center;padding:14px;z-index:50}
-.modal{width:100%;max-width:440px;max-height:88vh;overflow-y:auto;background:#0b1220;border:1px solid #233554;border-radius:16px;padding:16px}
-.modal h3{margin:0 0 12px;font-size:16px;color:var(--cyan)}
-.field{margin-bottom:10px}
-.field label{display:block;font-size:11px;color:var(--muted);margin-bottom:4px}
-.field input,.field select{width:100%;padding:9px 10px;border-radius:9px;background:#060b14;border:1px solid #223250;color:var(--text);font-size:13px}
-.pos-green{color:var(--teal)}.neg-red{color:var(--red)}
-`;
+export default function App() {
+  return (
+    <ErrorBoundary>
+      <AstraDashboard />
+    </ErrorBoundary>
+  );
+}
