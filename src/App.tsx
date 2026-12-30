@@ -6,10 +6,7 @@ type StrategyType = "auto_grid" | "quant_trend";
 type Side = "long" | "short";
 
 interface CandleBar { ts: number; o: number; h: number; l: number; c: number; v: number; }
-interface MarketSnapshot {
-  rsi: number; adx15: number; lastPx: number; crosses: number;
-  gridScore: number; gridSide: Side;
-}
+interface MarketSnapshot { rsi: number; adx15: number; lastPx: number; crosses: number; gridScore: number; gridSide: Side; }
 interface GridLevel { idx: number; buyPx: number; sellPx: number; status: string; entryFill: number; }
 interface ActiveGrid {
   instId: string; side: Side; phase: "waiting_entry" | "active";
@@ -213,7 +210,7 @@ function AstraDashboard() {
     const vis = Math.max(12, Math.min(candles.length, Math.round(v.visibleCount)));
     const rightOff = Math.max(0, Math.min(Math.max(0, candles.length - vis), Math.round(v.rightOffset)));
     const slice = candles.slice(Math.max(0, candles.length - rightOff - vis), candles.length - rightOff);
-    const padR = 62, padL = 6, padT = 14, padB = 18, cw = w - padL - padR, ch = h - padT - padB;
+    const padR = 64, padL = 6, padT = 22, padB = 20, cw = w - padL - padR, ch = h - padT - padB;
 
     let minP = Infinity, maxP = -Infinity;
     for (const b of slice) { if (b.l < minP) minP = b.l; if (b.h > maxP) maxP = b.h; }
@@ -221,7 +218,7 @@ function AstraDashboard() {
     if (activeGrid) { minP = Math.min(minP, activeGrid.slPx, activeGrid.lower); maxP = Math.max(maxP, activeGrid.slPx, activeGrid.upper); }
 
     const mid = (maxP + minP) / 2, zoomedSpan = Math.max(maxP - minP, mid * 0.002) / Math.max(0.3, Math.min(4.0, v.yZoom));
-    const pMin = mid - zoomedSpan * 0.58 + v.yPanPct * zoomedSpan, pMax = mid + zoomedSpan * 0.58 + v.yPanPct * zoomedSpan;
+    const pMin = mid - zoomedSpan * 0.60 + v.yPanPct * zoomedSpan, pMax = mid + zoomedSpan * 0.60 + v.yPanPct * zoomedSpan;
     const toY = (px: number) => padT + ((pMax - px) / (pMax - pMin)) * ch;
 
     ctx.strokeStyle = "#111c30"; ctx.lineWidth = 1;
@@ -233,20 +230,21 @@ function AstraDashboard() {
     }
 
     if (activeGrid) {
-      const drawH = (px: number, col: string, label: string, dashed = true) => {
+      const drawH = (px: number, col: string, label: string, dashed = true, rightAlign = false) => {
         const y = toY(px);
-        if (y < padT || y > h - padB) return;
+        if (y < padT - 4 || y > h - padB + 4) return;
         ctx.save(); if (dashed) ctx.setLineDash([4, 4]);
         ctx.strokeStyle = col; ctx.lineWidth = 1.2;
         ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(w - padR, y); ctx.stroke(); ctx.restore();
-        ctx.fillStyle = col; ctx.font = "bold 9px monospace"; ctx.textAlign = "left";
-        ctx.fillText(label, padL + 4, y - 3);
+        ctx.fillStyle = col; ctx.font = "bold 9px monospace";
+        ctx.textAlign = rightAlign ? "right" : "left";
+        ctx.fillText(label, rightAlign ? w - padR - 4 : padL + 4, y - 3);
       };
-      drawH(activeGrid.slPx, "#f43f5e", `SL ${fmtPx(activeGrid.slPx)}`, false);
-      drawH(activeGrid.bestEntryPx, "#19e3f5", `ENTRY ${fmtPx(activeGrid.bestEntryPx)}`, true);
+      drawH(activeGrid.slPx, "#f43f5e", `SL ${fmtPx(activeGrid.slPx)}`, false, false);
+      drawH(activeGrid.bestEntryPx, "#19e3f5", `ENTRY ${fmtPx(activeGrid.bestEntryPx)}`, true, true);
       for (const lv of activeGrid.levels) {
         const tp = activeGrid.side === "long" ? lv.sellPx : lv.buyPx;
-        drawH(tp, lv.status === "holding" ? "#10b981" : "#f59e0b", `L${lv.idx + 1} ${fmtPx(tp)}`, true);
+        drawH(tp, lv.status === "holding" ? "#10b981" : "#f59e0b", `L${lv.idx + 1} TP ${fmtPx(tp)}`, true, false);
       }
     }
 
@@ -299,7 +297,7 @@ function AstraDashboard() {
   const onChartTap = (e: React.MouseEvent<HTMLCanvasElement>) => {
     if (!candles.length) return;
     const rect = e.currentTarget.getBoundingClientRect();
-    const relX = (e.clientX - rect.left) / Math.max(1, rect.width - 62);
+    const relX = (e.clientX - rect.left) / Math.max(1, rect.width - 64);
     const v = viewRef.current, vis = Math.max(12, Math.min(candles.length, Math.round(v.visibleCount)));
     const rightOff = Math.max(0, Math.min(candles.length - vis, Math.round(v.rightOffset)));
     const b = candles[Math.max(0, Math.min(candles.length - 1, Math.max(0, candles.length - rightOff - vis) + Math.floor(relX * vis)))];
@@ -419,10 +417,11 @@ function AstraDashboard() {
           gridList.map((g) => {
             const curPx = st?.marketData?.[g.instId]?.lastPx || g.bestEntryPx;
             const isWait = g.phase === "waiting_entry";
+            const isShort = g.side === "short";
             return (
               <div key={g.instId} className="pos-card" style={{ borderColor: isWait ? "#f59e0b" : "var(--teal)" }}>
                 <div className="row" onClick={() => setSelectedSymbol(g.instId)}>
-                  <span><b className={g.side === "long" ? "tag-long" : "tag-short"}>{g.side.toUpperCase()}</b> <b>{g.instId}</b> ({g.gridMarginPct}% Mgn)</span>
+                  <span><b className={isShort ? "tag-short" : "tag-long"}>{g.side.toUpperCase()}</b> <b>{g.instId}</b> ({g.gridMarginPct}% Mgn)</span>
                   <div className="row" style={{ gap: 4 }}>
                     {isWait && <button className="btn btn-cyan btn-xs" onClick={(e) => { e.stopPropagation(); apiCall("/api/grid-manual", "POST", { symbol: g.instId, forceEnter: true }); }}>Enter Now</button>}
                     <button className="btn btn-danger btn-xs" onClick={(e) => { e.stopPropagation(); apiCall("/api/grid-switch", "POST", { symbol: g.instId }); }}>Switch</button>
@@ -431,7 +430,7 @@ function AstraDashboard() {
                 <div className="row mono" style={{ fontSize: 11, marginTop: 5 }}>
                   <span>Mark: <b>{fmtPx(curPx)}</b></span>
                   <span style={{ color: isWait ? "var(--amber)" : "var(--teal)", fontWeight: 700 }}>
-                    {isWait ? `⏳ WAIT ${g.side === "long" ? "<=" : ">="} ${fmtPx(g.bestEntryPx)}` : `✅ ACTIVE (${g.cycles} cyc)`}
+                    {isWait ? `⏳ WAIT ${isShort ? ">=" : "<="} ${fmtPx(g.bestEntryPx)}` : `✅ ACTIVE (${g.cycles} cyc)`}
                   </span>
                 </div>
                 <div className="row mono" style={{ fontSize: 10.5, marginTop: 4, color: "#cbd5e1" }}>
@@ -440,7 +439,9 @@ function AstraDashboard() {
                 </div>
                 {g.levels.map((lv) => (
                   <div key={lv.idx} className={`grid-lv mono ${lv.status === "holding" ? "hold" : ""}`}>
-                    <span>L{lv.idx + 1}: Buy <b>{fmtPx(lv.buyPx)}</b> | Sell <b>{fmtPx(lv.sellPx)}</b></span>
+                    <span>
+                      L{lv.idx + 1}: {isShort ? <>Short <b>{fmtPx(lv.sellPx)}</b> → TP <b>{fmtPx(lv.buyPx)}</b></> : <>Buy <b>{fmtPx(lv.buyPx)}</b> → TP <b>{fmtPx(lv.sellPx)}</b></>}
+                    </span>
                     <span style={{ color: lv.status === "holding" ? "var(--teal)" : "var(--muted)" }}>
                       {lv.status === "holding" ? `HOLD @ ${fmtPx(lv.entryFill)}` : isWait ? "ARMED" : lv.status.toUpperCase()}
                     </span>
