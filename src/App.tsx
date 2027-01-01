@@ -38,6 +38,12 @@ const fmtPx = (v: unknown): string => {
 };
 const n = (v: unknown, d = 2): string => (Number.isFinite(Number(v)) ? Number(v).toFixed(d) : (0).toFixed(d));
 
+const cleanUrl = (u: string) => {
+  let t = u.trim().replace(/\/+$/, "");
+  if (t && !/^https?:\/\//i.test(t)) t = `https://${t}`;
+  return t;
+};
+
 const APP_CSS = `
 :root{--bg:#040812;--card:#0a111f;--card2:#0f192d;--border:#1a2944;--cyan:#19e3f5;--teal:#10b981;--red:#f43f5e;--amber:#f59e0b;--text:#e2e8f0;--muted:#64748b}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
@@ -67,6 +73,7 @@ canvas#wheelCanvas{width:100%;height:260px;display:block}
 canvas#priceChart{width:100%;height:245px;display:block;border-radius:10px;background:#040811;border:1px solid #162238;touch-action:none}
 .sheet-row{display:flex;justify-content:space-between;align-items:center;padding:5px 0;border-bottom:1px solid #111c30;font-size:10.5px}
 .pos-green{color:var(--teal)}.neg-red{color:var(--red)}
+.err-box{background:rgba(244,63,94,.15);border:1px solid var(--red);color:#fda4af;border-radius:8px;padding:8px;font-size:11px;margin-bottom:10px}
 .modal-bg{position:fixed;inset:0;background:rgba(2,6,14,.84);backdrop-filter:blur(4px);display:flex;align-items:center;justify-content:center;padding:14px;z-index:50}
 .modal{width:100%;max-width:440px;max-height:88vh;overflow-y:auto;background:#0b1220;border:1px solid #233554;border-radius:16px;padding:16px}
 .modal h3{margin:0 0 12px;font-size:16px;color:var(--cyan)}
@@ -92,18 +99,21 @@ class ErrorBoundary extends React.Component<{ children: React.ReactNode }, { err
 
 function AstraDesk() {
   const [serverUrl, setServerUrl] = useState<string>(() => {
-    try { return JSON.parse(localStorage.getItem(CONN_STORAGE) || "{}").serverUrl || ""; } catch { return ""; }
+    try { return cleanUrl(JSON.parse(localStorage.getItem(CONN_STORAGE) || "{}").serverUrl || ""); } catch { return ""; }
   });
   const [serverPin, setServerPin] = useState<string>(() => {
     try { return JSON.parse(localStorage.getItem(CONN_STORAGE) || "{}").serverPin || ""; } catch { return ""; }
   });
   const [srv, setSrv] = useState<ServerState | null>(null);
   const [connStatus, setConnStatus] = useState<"connected" | "offline" | "unset">("unset");
-  const [selectedSymbol, setSelectedSymbol] = useState<string>("BTC-USDT-SWAP");
+  const [connError, setConnError] = useState<string>("");
+  const [selectedSymbol, setSelectedSymbol] = useState<string>("DOGE-USDT-SWAP");
   const [chartTf, setChartTf] = useState<"1m" | "5m" | "15m">("1m");
   const [candles, setCandles] = useState<CandleBar[]>([]);
   const [hoverInfo, setHoverInfo] = useState("Drag pan • Pinch or H+/V+ zoom");
   const [openModal, setOpenModal] = useState<null | "keys" | "tg" | "settings">(null);
+  const [modalErr, setModalErr] = useState<string>("");
+  const [saving, setSaving] = useState<boolean>(false);
 
   const wheelRef = useRef<HTMLCanvasElement | null>(null);
   const chartRef = useRef<HTMLCanvasElement | null>(null);
@@ -122,6 +132,7 @@ function AstraDesk() {
   const [fOkxPass, setFOkxPass] = useState("");
   const [fGroqKey, setFGroqKey] = useState("");
   const [fGroqModel, setFGroqModel] = useState("openai/gpt-oss-20b");
+  const [fUseAi, setFUseAi] = useState(true);
   const [fTgOn, setFTgOn] = useState(false);
   const [fTgToken, setFTgToken] = useState("");
   const [fTgChat, setFTgChat] = useState("");
@@ -131,25 +142,32 @@ function AstraDesk() {
   const [fMinCons, setFMinCons] = useState(0.70);
   const [fDailyLoss, setFDailyLoss] = useState(8.0);
 
-  const cleanUrl = (u: string) => u.trim().replace(/\/+$/, "");
-
-  async function apiCall(path: string, method: "GET" | "POST" = "GET", body?: Record<string, any>) {
-    const base = cleanUrl(serverUrl);
-    if (!base) { setConnStatus("unset"); return null; }
+  async function apiCall(path: string, method: "GET" | "POST" = "GET", body?: Record<string, any>, overrideUrl?: string, overridePin?: string) {
+    const base = cleanUrl(overrideUrl ?? serverUrl);
+    if (!base) { setConnStatus("unset"); throw new Error("Railway URL is empty. Enter it in 🔑."); }
+    const pin = overridePin ?? serverPin;
     const headers: Record<string, string> = { "Content-Type": "application/json" };
-    if (serverPin) headers["x-astra-pin"] = serverPin;
+    if (pin) headers["x-astra-pin"] = pin;
     const res = await fetch(`${base}${path}`, { method, headers, body: body ? JSON.stringify(body) : undefined });
     const data = await res.json();
     if (!res.ok || !data.ok) throw new Error(data.error || `HTTP ${res.status}`);
-    if (data.state) setSrv(data.state);
+    if (data.state) {
+      setSrv(data.state);
+      const list = data.state?.settings?.symbols;
+      if (Array.isArray(list) && list.length && !list.includes(selSymRef.current)) {
+        setSelectedSymbol(list[0]);
+      }
+    }
     setConnStatus("connected");
+    setConnError("");
     return data;
   }
 
   useEffect(() => {
     const poll = async () => {
       if (!cleanUrl(serverUrl)) { setConnStatus("unset"); return; }
-      try { await apiCall("/api/state", "GET"); } catch { setConnStatus("offline"); }
+      try { await apiCall("/api/state", "GET"); }
+      catch (e: any) { setConnStatus("offline"); setConnError(e?.message || "Unreachable"); }
     };
     poll();
     const t = setInterval(poll, 2500);
@@ -173,7 +191,6 @@ function AstraDesk() {
     return () => clearInterval(ct);
   }, [selectedSymbol, chartTf, serverUrl, serverPin]);
 
-  // 10-Agent Wheel Animation
   useEffect(() => {
     let raf = 0;
     const drawWheel = (t: number) => {
@@ -224,7 +241,6 @@ function AstraDesk() {
     return () => cancelAnimationFrame(raf);
   }, []);
 
-  // Interactive Price + TP/SL Chart
   function drawChart() {
     const canvas = chartRef.current;
     if (!canvas) return;
@@ -313,7 +329,7 @@ function AstraDesk() {
   const eq = Number(st?.totalEquity ?? 1000), totalPnl = Number(st?.totalPnl ?? 0), totalPnlPct = Number(st?.totalPnlPct ?? 0);
   const totTrades = Number(st?.wins || 0) + Number(st?.losses || 0), winRate = totTrades ? Math.round((Number(st?.wins || 0) / totTrades) * 100) : 0;
   const v = st?.activeVerdict;
-  const syms = Array.isArray(s?.symbols) && s.symbols.length ? s.symbols : ["BTC-USDT-SWAP", "ETH-USDT-SWAP", "SOL-USDT-SWAP"];
+  const syms = Array.isArray(s?.symbols) && s.symbols.length ? s.symbols : ["DOGE-USDT-SWAP", "PEPE-USDT-SWAP", "WIF-USDT-SWAP"];
   const posList = Object.values(st?.positions || {});
   const histList = Array.isArray(st?.tradeHistory) ? st!.tradeHistory! : [];
   const shortBase = selectedSymbol.split("-")[0];
@@ -327,13 +343,16 @@ function AstraDesk() {
       </div>
 
       <div className="row mono" style={{ fontSize: 10.5, color: "var(--muted)", marginBottom: 8 }}>
-        <span>{connStatus === "connected" ? "🟢 RAILWAY 24/7" : "🟠 OFFLINE"} • {(s?.mode || "PAPER").toUpperCase()} • GROQ {s?.useAi ? "ON" : "OFF"} • TG {s?.tgEnabled ? "ON" : "OFF"}</span>
+        <span>{connStatus === "connected" ? "🟢 RAILWAY 24/7" : connStatus === "unset" ? "⚠️ SET URL" : "🟠 OFFLINE"} • {(s?.mode || "PAPER").toUpperCase()} • GROQ {s?.useAi ? "ON" : "OFF"} • TG {s?.tgEnabled ? "ON" : "OFF"}</span>
         <span>{st?.dailySignals || 0}/{s?.dailySignalTarget || 300} SIG</span>
       </div>
 
       {connStatus !== "connected" && (
         <div className="card" style={{ borderColor: "#f59e0b" }}>
-          <div className="row"><span className="mono" style={{ color: "#fbbf24" }}>Connect Railway URL in 🔑</span><button className="btn btn-cyan" onClick={() => { setFUrl(serverUrl); setFPin(serverPin); setOpenModal("keys"); }}>Connect</button></div>
+          <div className="row">
+            <span className="mono" style={{ fontSize: 11, color: "#fbbf24" }}>{connError || "Enter your Railway URL in 🔑"}</span>
+            <button className="btn btn-cyan" onClick={() => { setModalErr(""); setFUrl(serverUrl); setFPin(serverPin); setOpenModal("keys"); }}>Connect</button>
+          </div>
         </div>
       )}
 
@@ -347,10 +366,10 @@ function AstraDesk() {
             </div>
           </div>
           <div className="row" style={{ gap: 5 }}>
-            <button className="btn" onClick={() => apiCall("/api/pause", "POST", { paused: !st?.paused })}>{st?.paused ? "▶" : "||"}</button>
-            <button className="btn" onClick={() => { setFUrl(serverUrl); setFPin(serverPin); if (s) { setFMode(s.mode); setFGroqModel(s.groqModel); } setOpenModal("keys"); }}>🔑</button>
-            <button className="btn" onClick={() => { if (s) setFTgOn(s.tgEnabled); setOpenModal("tg"); }}>✈️</button>
-            <button className="btn" onClick={() => { if (s) { setFLev(s.leverage); setFMaxPos(s.maxPositions); setFAlloc(s.allocPct); setFMinCons(s.minConsensus); setFDailyLoss(s.dailyMaxLossPct); } setOpenModal("settings"); }}>⚙️</button>
+            <button className="btn" onClick={() => apiCall("/api/pause", "POST", { paused: !st?.paused }).catch(() => {})}>{st?.paused ? "▶" : "||"}</button>
+            <button className="btn" onClick={() => { setModalErr(""); setFUrl(serverUrl); setFPin(serverPin); if (s) { setFMode(s.mode); setFGroqModel(s.groqModel); setFUseAi(s.useAi); } setOpenModal("keys"); }}>🔑</button>
+            <button className="btn" onClick={() => { setModalErr(""); if (s) setFTgOn(s.tgEnabled); setOpenModal("tg"); }}>✈️</button>
+            <button className="btn" onClick={() => { setModalErr(""); if (s) { setFLev(s.leverage); setFMaxPos(s.maxPositions); setFAlloc(s.allocPct); setFMinCons(s.minConsensus); setFDailyLoss(s.dailyMaxLossPct); } setOpenModal("settings"); }}>⚙️</button>
           </div>
         </div>
       </div>
@@ -361,7 +380,6 @@ function AstraDesk() {
         <div className="stat-box"><div className="stat-lbl">Open Pos</div><div className="stat-num mono" style={{ color: "var(--cyan)" }}>{posList.length}/{s?.maxPositions || 2}</div></div>
       </div>
 
-      {/* 10-AGENT ASTRA WHEEL + VERDICT */}
       <div className="card">
         <div className="row mono" style={{ fontSize: 11, marginBottom: 4 }}>
           <span style={{ color: "var(--cyan)", fontWeight: 800 }}>ASTRA WHEEL • 10 AGENTS</span>
@@ -374,7 +392,6 @@ function AstraDesk() {
         <div className="mono" style={{ fontSize: 11, color: "var(--muted)", textAlign: "center" }}>{v?.reason || "Evaluating 30 OKX perpetual pairs..."}</div>
       </div>
 
-      {/* LIVE INTERACTIVE CHART + MANUAL CONTROLS */}
       <div className="card">
         <div className="row" style={{ marginBottom: 6 }}>
           <select value={selectedSymbol} onChange={(e) => { setSelectedSymbol(e.target.value); viewRef.current = { visibleCount: 42, rightOffset: 0, yZoom: 1, yPanPct: 0 }; }}
@@ -404,17 +421,16 @@ function AstraDesk() {
             if (b) setHoverInfo(`O:${fmtPx(b.o)} H:${fmtPx(b.h)} L:${fmtPx(b.l)} C:${fmtPx(b.c)}`);
           }} />
         <div className="row" style={{ marginTop: 8 }}>
-          <button className="btn btn-buy" onClick={() => apiCall("/api/trade", "POST", { symbol: selectedSymbol, side: "long" })}>BUY {shortBase}</button>
-          <button className="btn btn-sell" onClick={() => apiCall("/api/trade", "POST", { symbol: selectedSymbol, side: "short" })}>SELL {shortBase}</button>
+          <button className="btn btn-buy" onClick={() => apiCall("/api/trade", "POST", { symbol: selectedSymbol, side: "long" }).catch((e) => setConnError(e.message))}>BUY {shortBase}</button>
+          <button className="btn btn-sell" onClick={() => apiCall("/api/trade", "POST", { symbol: selectedSymbol, side: "short" }).catch((e) => setConnError(e.message))}>SELL {shortBase}</button>
         </div>
       </div>
 
-      {/* ACTIVE SCALPS */}
       {posList.length > 0 && (
         <div className="card">
           <div className="row" style={{ marginBottom: 6 }}>
             <span className="mono" style={{ color: "var(--cyan)", fontWeight: 800 }}>ACTIVE POSITIONS ({posList.length})</span>
-            <button className="btn btn-danger" onClick={() => apiCall("/api/close", "POST", { all: true })}>CLOSE ALL</button>
+            <button className="btn btn-danger" onClick={() => apiCall("/api/close", "POST", { all: true }).catch(() => {})}>CLOSE ALL</button>
           </div>
           {posList.map((p) => {
             const curPx = st?.marketData?.[p.instId]?.lastPx || p.entryPx;
@@ -424,7 +440,7 @@ function AstraDesk() {
               <div key={p.instId} style={{ background: "#070e1d", border: "1px solid #1b2c4b", borderRadius: 10, padding: 9, marginTop: 6 }}>
                 <div className="row">
                   <span><b className={p.side === "long" ? "pos-green" : "neg-red"}>{p.side.toUpperCase()}</b> <b>{p.instId}</b></span>
-                  <button className="btn btn-danger" onClick={() => apiCall("/api/close", "POST", { symbol: p.instId })}>CLOSE</button>
+                  <button className="btn btn-danger" onClick={() => apiCall("/api/close", "POST", { symbol: p.instId }).catch(() => {})}>CLOSE</button>
                 </div>
                 <div className="row mono" style={{ fontSize: 11, marginTop: 4 }}>
                   <span>Entry: {fmtPx(p.entryPx)}</span>
@@ -440,7 +456,6 @@ function AstraDesk() {
         </div>
       )}
 
-      {/* $ tail -f sheet.log */}
       <div className="card">
         <div className="row" style={{ marginBottom: 6 }}>
           <span className="mono" style={{ color: "var(--cyan)", fontWeight: 800 }}>$ tail -f sheet.log</span>
@@ -462,26 +477,31 @@ function AstraDesk() {
       {openModal === "keys" && (
         <div className="modal-bg open"><div className="modal">
           <h3>🔑 Railway & OKX Keys</h3>
-          <div className="field"><label>Railway URL</label><input type="text" value={fUrl} onChange={(e) => setFUrl(e.target.value)} /></div>
-          <div className="field"><label>PIN</label><input type="password" value={fPin} onChange={(e) => setFPin(e.target.value)} /></div>
+          {modalErr && <div className="err-box mono">{modalErr}</div>}
+          <div className="field"><label>Railway URL</label><input type="text" placeholder="https://okx-ai-trader-pro-production.up.railway.app" value={fUrl} onChange={(e) => setFUrl(e.target.value)} /></div>
+          <div className="field"><label>PIN (if ASTRA_PIN set)</label><input type="password" value={fPin} onChange={(e) => setFPin(e.target.value)} /></div>
           <div className="field"><label>Mode</label><select value={fMode} onChange={(e) => setFMode(e.target.value as TradeMode)}><option value="paper">PAPER</option><option value="demo">OKX DEMO</option><option value="live">OKX LIVE</option></select></div>
-          <div className="field"><label>OKX Key</label><input type="password" value={fOkxKey} onChange={(e) => setFOkxKey(e.target.value)} /></div>
+          <div className="field"><label>OKX Key (blank = keep)</label><input type="password" value={fOkxKey} onChange={(e) => setFOkxKey(e.target.value)} /></div>
           <div className="field"><label>OKX Secret</label><input type="password" value={fOkxSec} onChange={(e) => setFOkxSec(e.target.value)} /></div>
           <div className="field"><label>OKX Passphrase</label><input type="password" value={fOkxPass} onChange={(e) => setFOkxPass(e.target.value)} /></div>
           <div className="field"><label>Groq API Key</label><input type="password" value={fGroqKey} onChange={(e) => setFGroqKey(e.target.value)} /></div>
           <div className="field"><label>Groq Model</label><input type="text" value={fGroqModel} onChange={(e) => setFGroqModel(e.target.value)} /></div>
+          <div className="field"><label>Groq AI Confirmation</label><select value={String(fUseAi)} onChange={(e) => setFUseAi(e.target.value === "true")}><option value="true">ON</option><option value="false">OFF</option></select></div>
           <div className="row" style={{ marginTop: 12 }}>
             <button className="btn" onClick={() => setOpenModal(null)}>Cancel</button>
-            <button className="btn btn-cyan" onClick={async () => {
-              const u = cleanUrl(fUrl); localStorage.setItem(CONN_STORAGE, JSON.stringify({ serverUrl: u, serverPin: fPin }));
-              setServerUrl(u); setServerPin(fPin); setOpenModal(null);
-              if (u) {
-                try {
-                  const headers: Record<string, string> = { "Content-Type": "application/json" }; if (fPin) headers["x-astra-pin"] = fPin;
-                  await fetch(`${u}/api/keys`, { method: "POST", headers, body: JSON.stringify({ mode: fMode, okxKey: fOkxKey, okxSecret: fOkxSec, okxPass: fOkxPass, groqKey: fGroqKey, groqModel: fGroqModel }) });
-                } catch {}
-              }
-            }}>Save</button>
+            <button className="btn btn-cyan" disabled={saving} onClick={async () => {
+              const u = cleanUrl(fUrl);
+              if (!u) { setModalErr("Please enter your Railway URL."); return; }
+              setSaving(true); setModalErr("");
+              try {
+                localStorage.setItem(CONN_STORAGE, JSON.stringify({ serverUrl: u, serverPin: fPin }));
+                setServerUrl(u); setServerPin(fPin);
+                await apiCall("/api/keys", "POST", { mode: fMode, okxKey: fOkxKey, okxSecret: fOkxSec, okxPass: fOkxPass, groqKey: fGroqKey, groqModel: fGroqModel, useAi: fUseAi }, u, fPin);
+                setOpenModal(null);
+              } catch (e: any) {
+                setModalErr(e?.message || "Failed to connect to Railway.");
+              } finally { setSaving(false); }
+            }}>{saving ? "Saving..." : "Save & Connect"}</button>
           </div>
         </div></div>
       )}
@@ -489,13 +509,22 @@ function AstraDesk() {
       {openModal === "tg" && (
         <div className="modal-bg open"><div className="modal">
           <h3>✈️ Telegram Alerts</h3>
+          {modalErr && <div className="err-box mono">{modalErr}</div>}
           <div className="field"><label>Enabled</label><select value={String(fTgOn)} onChange={(e) => setFTgOn(e.target.value === "true")}><option value="false">OFF</option><option value="true">ON</option></select></div>
-          <div className="field"><label>Token</label><input type="password" value={fTgToken} onChange={(e) => setFTgToken(e.target.value)} /></div>
+          <div className="field"><label>Bot Token</label><input type="password" value={fTgToken} onChange={(e) => setFTgToken(e.target.value)} /></div>
           <div className="field"><label>Chat ID</label><input type="text" value={fTgChat} onChange={(e) => setFTgChat(e.target.value)} /></div>
           <div className="row" style={{ marginTop: 12 }}>
-            <button className="btn" onClick={() => apiCall("/api/telegram", "POST", { tgEnabled: true, tgToken: fTgToken, tgChatId: fTgChat, test: true })}>Test</button>
+            <button className="btn" disabled={saving} onClick={async () => {
+              setSaving(true); setModalErr("");
+              try { await apiCall("/api/telegram", "POST", { tgEnabled: true, tgToken: fTgToken, tgChatId: fTgChat, test: true }); }
+              catch (e: any) { setModalErr(e?.message || "Test failed."); } finally { setSaving(false); }
+            }}>Test</button>
             <button className="btn" onClick={() => setOpenModal(null)}>Close</button>
-            <button className="btn btn-cyan" onClick={async () => { await apiCall("/api/telegram", "POST", { tgEnabled: fTgOn, tgToken: fTgToken, tgChatId: fTgChat }); setOpenModal(null); }}>Save</button>
+            <button className="btn btn-cyan" disabled={saving} onClick={async () => {
+              setSaving(true); setModalErr("");
+              try { await apiCall("/api/telegram", "POST", { tgEnabled: fTgOn, tgToken: fTgToken, tgChatId: fTgChat }); setOpenModal(null); }
+              catch (e: any) { setModalErr(e?.message || "Save failed."); } finally { setSaving(false); }
+            }}>{saving ? "Saving..." : "Save"}</button>
           </div>
         </div></div>
       )}
@@ -503,6 +532,7 @@ function AstraDesk() {
       {openModal === "settings" && (
         <div className="modal-bg open"><div className="modal">
           <h3>⚙️ 10-Agent Desk Settings</h3>
+          {modalErr && <div className="err-box mono">{modalErr}</div>}
           <div className="grid2">
             <div className="field"><label>Leverage</label><input type="number" min={1} max={20} value={fLev} onChange={(e) => setFLev(Number(e.target.value))} /></div>
             <div className="field"><label>Margin/Trade (%)</label><input type="number" min={10} max={95} value={fAlloc} onChange={(e) => setFAlloc(Number(e.target.value))} /></div>
@@ -513,9 +543,19 @@ function AstraDesk() {
           </div>
           <div className="field"><label>Daily Loss Halt (%)</label><input type="number" step={0.5} min={2} max={30} value={fDailyLoss} onChange={(e) => setFDailyLoss(Number(e.target.value))} /></div>
           <div className="row" style={{ marginTop: 12 }}>
-            {isPaper && <button className="btn btn-danger" onClick={async () => { await apiCall("/api/reset-paper", "POST", {}); setOpenModal(null); }}>Reset $1k</button>}
+            {isPaper && <button className="btn btn-danger" disabled={saving} onClick={async () => {
+              setSaving(true); setModalErr("");
+              try { await apiCall("/api/reset-paper", "POST", {}); setOpenModal(null); }
+              catch (e: any) { setModalErr(e?.message || "Reset failed."); } finally { setSaving(false); }
+            }}>Reset $1k</button>}
             <button className="btn" onClick={() => setOpenModal(null)}>Cancel</button>
-            <button className="btn btn-cyan" onClick={async () => { await apiCall("/api/settings", "POST", { leverage: fLev, maxPositions: fMaxPos, allocPct: fAlloc, minConsensus: fMinCons, dailyMaxLossPct: fDailyLoss }); setOpenModal(null); }}>Save</button>
+            <button className="btn btn-cyan" disabled={saving} onClick={async () => {
+              setSaving(true); setModalErr("");
+              try {
+                await apiCall("/api/settings", "POST", { leverage: fLev, maxPositions: fMaxPos, allocPct: fAlloc, minConsensus: fMinCons, dailyMaxLossPct: fDailyLoss });
+                setOpenModal(null);
+              } catch (e: any) { setModalErr(e?.message || "Failed to save settings."); } finally { setSaving(false); }
+            }}>{saving ? "Saving..." : "Save"}</button>
           </div>
         </div></div>
       )}
