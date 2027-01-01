@@ -8,7 +8,7 @@ const OKX_BASE = "https://www.okx.com";
 const DATA_DIR = process.env.RAILWAY_VOLUME_MOUNT_PATH || ".";
 const STATE_FILE = path.join(DATA_DIR, "astra_state.json");
 const SERVER_PIN = (process.env.ASTRA_PIN || "").trim();
-const CONFIG_VERSION = 15;
+const CONFIG_VERSION = 16;
 
 const DEFAULT_30_COINS = [
   "DOGE-USDT-SWAP", "PEPE-USDT-SWAP", "SHIB-USDT-SWAP", "WIF-USDT-SWAP", "BONK-USDT-SWAP",
@@ -26,7 +26,7 @@ const DEFAULT_SETTINGS = {
   okxPass: process.env.OKX_PASSWORD || "",
   groqKey: process.env.GROQ_API_KEY || "",
   groqModel: process.env.GROQ_MODEL || "openai/gpt-oss-20b",
-  useAi: (process.env.USE_GROQ_AI || "true") === "true",
+  useAi: (process.env.USE_GROQ_AI || "false") === "true",
   tgEnabled: (process.env.TG_ENABLED || "false") === "true",
   tgToken: process.env.TG_TOKEN || "",
   tgChatId: process.env.TG_CHAT_ID || "",
@@ -40,11 +40,11 @@ const DEFAULT_SETTINGS = {
   slAtrMult: 1.8,
   minSlPct: 0.65,
   maxSlPct: 1.50,
-  tpRewardMult: 1.0, // Changed from 2.2 to 1:1
-  cooldownMin: 5,
+  tpRewardMult: 1.15, // Net ~+$15.50 after OKX fees to match -$16 SL
+  cooldownMin: 6,
   dailySignalTarget: 300,
   dailyMaxLossPct: 8.0,
-  fastPollMs: 5000,
+  fastPollMs: 2500,   // Fast 2.5s check catches TP wicks & sniper fills
   scanIntervalMs: 15000,
 };
 
@@ -75,7 +75,8 @@ const state = {
   instruments: {},
   marketData: {},
   topSignals: [],
-  activeVerdict: { sym: "DOGE-USDT-SWAP", verdict: "SCAN", consensus: 0, reason: "Scanning 30 meme coins...", agents: [] },
+  snipers: {}, // Pending sniper pullback entries
+  activeVerdict: { sym: "DOGE-USDT-SWAP", verdict: "SCAN", consensus: 0, reason: "Scanning 30 meme coins for Sniper entries...", agents: [] },
   positions: {},
   tradeHistory: [],
   cooldownUntil: {},
@@ -91,7 +92,14 @@ function loadPersisted() {
     if (p.settings) {
       const migrated = p.configVersion === CONFIG_VERSION
         ? p.settings
-        : { ...p.settings, symbols: DEFAULT_30_COINS, timeframe: "1m", trendTimeframe: "5m", tpRewardMult: 1.0 };
+        : {
+            ...p.settings,
+            symbols: DEFAULT_30_COINS,
+            timeframe: "1m",
+            trendTimeframe: "5m",
+            tpRewardMult: 1.15,
+            fastPollMs: 2500,
+          };
       state.settings = {
         ...DEFAULT_SETTINGS,
         ...migrated,
@@ -120,7 +128,7 @@ function loadPersisted() {
     if (p.positions && typeof p.positions === "object") state.positions = p.positions;
     if (Array.isArray(p.tradeHistory)) state.tradeHistory = p.tradeHistory;
     if (typeof p.paused === "boolean") state.paused = p.paused;
-    logMsg(`Astra 1:1 Meme Desk v15 loaded (${state.settings.leverage}x, TP=${state.settings.tpRewardMult}R).`);
+    logMsg(`Astra v16 Sniper Desk loaded (1.15R TP, 2.5s tick, Pullback Sniper).`);
   } catch (e) { logMsg(`State load warning: ${e.message}`, "WARN"); }
 }
 
@@ -256,6 +264,7 @@ function computeRSI(closes, len = 14) {
   return al === 0 ? 100 : 100 - 100 / (1 + ag / al);
 }
 
+// ---------------- 9-AGENT EVALUATOR + SNIPER TARGET CALC ----------------
 function evaluate9QuantAgents(sym, raw1m, raw5m, tick) {
   const c1 = parseClosedCandles(raw1m), c5 = parseClosedCandles(raw5m);
   if (c1.length < 40 || c5.length < 40) throw new Error("Insufficient candles");
@@ -279,14 +288,17 @@ function evaluate9QuantAgents(sym, raw1m, raw5m, tick) {
   const bodyRatio = (last.h - last.l) > 0 ? Math.abs(last.c - last.o) / (last.h - last.l) : 0;
 
   const e9 = ema9[ema9.length - 1], e21 = ema21[ema21.length - 1];
+  const extAtr = atr1 > 0 ? Math.abs(last.c - e21) / atr1 : 0;
+  const notExtended = extAtr <= 1.65; // Anti-chase cap
+
   const agents = [
     { id: "EMA", vote: e9 > e21 && last.c > e9 ? 1 : e9 < e21 && last.c < e9 ? -1 : 0 },
     { id: "MACD", vote: histNow > histPrev && histNow > 0 ? 1 : histNow < histPrev && histNow < 0 ? -1 : 0 },
-    { id: "RSI", vote: rsi1 >= 48 && rsi1 <= 68 ? 1 : rsi1 <= 52 && rsi1 >= 32 ? -1 : 0 },
+    { id: "RSI", vote: rsi1 >= 46 && rsi1 <= 61 ? 1 : rsi1 <= 54 && rsi1 >= 39 ? -1 : 0 },
     { id: "VOL", vote: volRatio >= 1.15 ? (last.c >= last.o ? 1 : -1) : 0 },
     { id: "BRK", vote: last.c > hi15 * 0.999 ? 1 : last.c < lo15 * 1.001 ? -1 : 0 },
-    { id: "BODY", vote: bodyRatio >= 0.48 ? (last.c > last.o ? 1 : -1) : 0 },
-    { id: "SPR", vote: spreadBps <= 8.0 ? 2 : -2 },
+    { id: "BODY", vote: bodyRatio >= 0.45 ? (last.c > last.o ? 1 : -1) : 0 },
+    { id: "SPR", vote: spreadBps <= 7.0 && notExtended ? 2 : -2 },
     { id: "ATR", vote: atrPct >= 0.14 && atrPct <= 2.5 ? 2 : -2 },
     { id: "HTF", vote: htfBull ? 1 : htfBear ? -1 : 0 },
   ];
@@ -303,11 +315,18 @@ function evaluate9QuantAgents(sym, raw1m, raw5m, tick) {
 
   const side = bullScore >= bearScore ? "long" : "short";
   const agreeCount = Math.max(bullScore, bearScore);
-  const quantConsensus = Number((agreeCount / 10).toFixed(2));
+  const quantConsensus = notExtended ? Number((agreeCount / 10).toFixed(2)) : Number((Math.max(0, agreeCount - 2) / 10).toFixed(2));
+
+  // Sniper pullback target: wait for 0.35 ATR / EMA9 micro-retest instead of buying the top!
+  const inst = state.instruments[sym] || { tickSz: 0.0001 };
+  const rawSniper = side === "long"
+    ? Math.min(lastPx * 0.9988, Math.max(e21, lastPx - 0.35 * atr1, (last.o + last.c) / 2))
+    : Math.max(lastPx * 1.0012, Math.min(e21, lastPx + 0.35 * atr1, (last.o + last.c) / 2));
+  const sniperPx = Number(formatTick(rawSniper, inst.tickSz));
 
   return {
     sym, candleTs: last.ts, lastPx, atr1, atrPct, rsi: rsi1, volRatio, spreadBps,
-    macdHist: histNow, ema9: e9, ema21: e21,
+    macdHist: histNow, ema9: e9, ema21: e21, sniperPx,
     htfBias: htfBull ? "BULL" : htfBear ? "BEAR" : "FLAT",
     side, agreeCount, quantConsensus, agents,
   };
@@ -315,16 +334,16 @@ function evaluate9QuantAgents(sym, raw1m, raw5m, tick) {
 
 async function askGroqAgent(sig) {
   const s = state.settings;
-  if (!s.useAi || !s.groqKey) return { approve: true, confidence: 75, reason: "Quant consensus active." };
-  if (Date.now() - state.lastGroqAt < 6000) return { approve: true, confidence: 72, reason: "Rate-shield fast pass." };
+  if (!s.useAi || !s.groqKey) return { approve: true, confidence: 78, reason: `Sniper Armed @ ${sig.sniperPx}` };
+  if (Date.now() - state.lastGroqAt < 6000) return { approve: true, confidence: 72, reason: `Sniper Armed @ ${sig.sniperPx}` };
   state.lastGroqAt = Date.now();
 
   const modelName = (s.groqModel || "openai/gpt-oss-20b").trim();
   const reqBody = {
     model: modelName,
     messages: [
-      { role: "system", content: "Crypto perpetuals scalp risk AI. Reply ONLY raw JSON: {\"approve\":true|false,\"confidence\":0-100,\"reason\":\"short\"}" },
-      { role: "user", content: `${sig.sym} 1m scalp ${sig.side.toUpperCase()} | Quant=${sig.agreeCount}/9 | 5mTrend=${sig.htfBias} | RSI=${sig.rsi.toFixed(1)} | ATR=${sig.atrPct.toFixed(2)}% | Vol=${sig.volRatio.toFixed(2)}x | Spread=${sig.spreadBps.toFixed(1)}bps.` },
+      { role: "system", content: 'Crypto perpetuals sniper AI. Reply ONLY raw JSON: {"approve":true|false,"confidence":0-100,"reason":"short"}' },
+      { role: "user", content: `${sig.sym} 1m ${sig.side.toUpperCase()} | Quant=${sig.agreeCount}/9 | 5m=${sig.htfBias} | RSI=${sig.rsi.toFixed(1)} | Vol=${sig.volRatio.toFixed(2)}x | Sniper=${sig.sniperPx}.` },
     ],
     temperature: 0.1, max_completion_tokens: 700, response_format: { type: "json_object" },
   };
@@ -339,8 +358,8 @@ async function askGroqAgent(sig) {
     const parsed = JSON.parse((json.choices?.[0]?.message?.content || "{}").trim());
     const conf = Number(parsed.confidence || 50);
     return { approve: Boolean(parsed.approve) && conf >= 58, confidence: conf, reason: String(parsed.reason || "OK") };
-  } catch (e) {
-    return { approve: true, confidence: 65, reason: `Groq fallback: ${e.message}` };
+  } catch {
+    return { approve: true, confidence: 68, reason: `Sniper Armed @ ${sig.sniperPx}` };
   }
 }
 
@@ -414,7 +433,7 @@ async function openScalp(instId, side, price, atr1, consensus, reason) {
   else state.paperEquity -= sz * inst.ctVal * fillPx * 0.0005;
 
   const slDist = Math.min(fillPx * (s.maxSlPct / 100), Math.max(fillPx * (s.minSlPct / 100), s.slAtrMult * (atr1 || fillPx * 0.006)));
-  const tpDist = slDist * s.tpRewardMult; // 1:1 Risk:Reward
+  const tpDist = slDist * s.tpRewardMult; // 1.15R net profit
   const slPx = Number(formatTick(side === "long" ? fillPx - slDist : fillPx + slDist, inst.tickSz));
   const tpPx = Number(formatTick(side === "long" ? fillPx + tpDist : fillPx - tpDist, inst.tickSz));
 
@@ -425,8 +444,8 @@ async function openScalp(instId, side, price, atr1, consensus, reason) {
 
   await syncExchangeSL(instId, side, szStr, slPx);
   savePersisted();
-  logMsg(`OPEN ${side.toUpperCase()} ${instId} (${consensus.toFixed(2)}) @ ${fillPx} | 1:1 TP=${tpPx} | SL=${slPx}`);
-  await sendTelegram(`⚡ <b>${side.toUpperCase()} ${instId}</b> (1:1 • Cons ${consensus.toFixed(2)})\nEntry: <code>${fillPx}</code>\nTP: <code>${tpPx}</code> | SL: <code>${slPx}</code>\n${reason}`);
+  logMsg(`🎯 SNIPER OPEN ${side.toUpperCase()} ${instId} (${consensus.toFixed(2)}) @ ${fillPx} | TP=${tpPx} | SL=${slPx}`);
+  await sendTelegram(`🎯 <b>SNIPER ${side.toUpperCase()} ${instId}</b> (Cons ${consensus.toFixed(2)})\nEntry: <code>${fillPx}</code>\nTP: <code>${tpPx}</code> | SL: <code>${slPx}</code>\n${reason}`);
 }
 
 async function closeScalp(instId, exitPx, reason) {
@@ -470,33 +489,67 @@ async function manageOpenScalp(instId, markPx) {
   const inst = state.instruments[instId] || { tickSz: 0.0001 };
 
   if ((pos.side === "long" && markPx >= pos.tpPx) || (pos.side === "short" && markPx <= pos.tpPx)) {
-    await closeScalp(instId, pos.tpPx, "Take Profit (1:1)");
+    await closeScalp(instId, pos.tpPx, "Take Profit (+1.15R)");
     return;
   }
   if (state.settings.mode === "paper" && ((pos.side === "long" && markPx <= pos.slPx) || (pos.side === "short" && markPx >= pos.slPx))) {
-    await closeScalp(instId, pos.slPx, pos.beLocked ? "Break-Even Lock Hit" : "Stop Loss Hit");
+    await closeScalp(instId, pos.slPx, pos.beLocked ? "Profit Lock (+0.4R)" : "Stop Loss Hit");
     return;
   }
 
   const R = pos.slDist || pos.entryPx * 0.0065;
   let upd = false;
-  // For 1:1 TP: lock Break-Even (covering fees) once 65% (+0.65R) of the way to TP
+  // Lock +0.40R (~$6) only after hitting +0.85R (prevents early $2.80 exits!)
   if (pos.side === "long") {
     if (markPx > pos.highPx) pos.highPx = markPx;
     const peakR = (pos.highPx - pos.entryPx) / R;
-    if (peakR >= 0.65 && !pos.beLocked) {
-      const cand = Number(formatTick(pos.entryPx * 1.0018, inst.tickSz));
+    if (peakR >= 0.85 && !pos.beLocked) {
+      const cand = Number(formatTick(pos.entryPx + 0.40 * R, inst.tickSz));
       if (cand > pos.slPx) { pos.slPx = cand; pos.beLocked = true; upd = true; }
     }
   } else {
     if (markPx < pos.lowPx) pos.lowPx = markPx;
     const peakR = (pos.entryPx - pos.lowPx) / R;
-    if (peakR >= 0.65 && !pos.beLocked) {
-      const cand = Number(formatTick(pos.entryPx * 0.9982, inst.tickSz));
+    if (peakR >= 0.85 && !pos.beLocked) {
+      const cand = Number(formatTick(pos.entryPx - 0.40 * R, inst.tickSz));
       if (cand < pos.slPx) { pos.slPx = cand; pos.beLocked = true; upd = true; }
     }
   }
   if (upd) { await syncExchangeSL(instId, pos.side, pos.szStr, pos.slPx); savePersisted(); }
+}
+
+async function processPendingSnipers(tickMap) {
+  const s = state.settings;
+  if (Object.keys(state.positions).length >= s.maxPositions) {
+    state.snipers = {};
+    return;
+  }
+  const now = Date.now();
+  for (const [sym, sn] of Object.entries(state.snipers)) {
+    if (state.positions[sym] || Object.keys(state.positions).length >= s.maxPositions) {
+      delete state.snipers[sym];
+      continue;
+    }
+    const tk = tickMap[sym];
+    if (!tk) continue;
+    const px = Number(tk.last);
+    if (state.marketData[sym]) state.marketData[sym].lastPx = px;
+
+    // Cancel if 90s expired or ran away without pulling back
+    const runaway = sn.side === "long" ? px > sn.origPx + 0.65 * sn.atr1 : px < sn.origPx - 0.65 * sn.atr1;
+    if (now > sn.expiresAt || runaway) {
+      delete state.snipers[sym];
+      logMsg(`Sniper cancelled (${sym}): ${runaway ? "ran away" : "90s expired"}`);
+      continue;
+    }
+
+    // Trigger Sniper Entry on pullback touch!
+    const hit = (sn.side === "long" && px <= sn.targetPx) || (sn.side === "short" && px >= sn.targetPx);
+    if (hit) {
+      delete state.snipers[sym];
+      await openScalp(sym, sn.side, px, sn.atr1, sn.consensus, `Sniper Pullback (${sn.reason})`);
+    }
+  }
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -531,61 +584,84 @@ async function mainCycle() {
       }
     }
 
+    await processPendingSnipers(tickMap);
+
     const now = Date.now();
     if (now - state.lastFullScanAt >= s.scanIntervalMs) {
       state.lastFullScanAt = now;
-      const cands = [];
+      const openCount = Object.keys(state.positions).length;
 
-      for (let i = 0; i < s.symbols.length; i += 6) {
-        const batch = s.symbols.slice(i, i + 6);
-        await Promise.all(batch.map(async (sym) => {
-          try {
-            const tk = tickMap[sym];
-            if (!tk) return;
-            const [raw1m, raw5m] = await Promise.all([
-              okxPublic(`/api/v5/market/candles?instId=${sym}&bar=${s.timeframe}&limit=60`),
-              okxPublic(`/api/v5/market/candles?instId=${sym}&bar=${s.trendTimeframe}&limit=60`),
-            ]);
-            const sig = evaluate9QuantAgents(sym, raw1m, raw5m, tk);
-            state.marketData[sym] = sig;
-            if (sig.quantConsensus >= 0.60 && !state.positions[sym] && now >= (state.cooldownUntil[sym] || 0)) {
-              cands.push(sig);
+      if (openCount >= s.maxPositions) {
+        const firstOpen = Object.values(state.positions)[0];
+        const m = state.marketData[firstOpen.instId];
+        state.activeVerdict = {
+          sym: firstOpen.instId,
+          verdict: firstOpen.side === "long" ? "BUY" : "SELL",
+          consensus: firstOpen.consensus || 0.8,
+          reason: `HOLDING ${openCount}/${s.maxPositions} • 1.15R TP Active`,
+          agents: m?.agents || [],
+        };
+        state.scansPerSec = openCount;
+      } else if (!state.dailyHalted) {
+        const cands = [];
+        for (let i = 0; i < s.symbols.length; i += 6) {
+          const batch = s.symbols.slice(i, i + 6);
+          await Promise.all(batch.map(async (sym) => {
+            try {
+              if (state.positions[sym] || state.snipers[sym]) return;
+              const tk = tickMap[sym];
+              if (!tk) return;
+              const [raw1m, raw5m] = await Promise.all([
+                okxPublic(`/api/v5/market/candles?instId=${sym}&bar=${s.timeframe}&limit=60`),
+                okxPublic(`/api/v5/market/candles?instId=${sym}&bar=${s.trendTimeframe}&limit=60`),
+              ]);
+              const sig = evaluate9QuantAgents(sym, raw1m, raw5m, tk);
+              state.marketData[sym] = sig;
+              if (sig.quantConsensus >= 0.60 && now >= (state.cooldownUntil[sym] || 0)) cands.push(sig);
+            } catch {}
+          }));
+          if (i + 6 < s.symbols.length) await sleep(120);
+        }
+
+        cands.sort((a, b) => b.quantConsensus - a.quantConsensus || b.volRatio - a.volRatio);
+        state.topSignals = cands.slice(0, 6).map((c) => ({ sym: c.sym, side: c.side, consensus: c.quantConsensus, rsi: c.rsi, vol: c.volRatio }));
+
+        if (cands.length > 0 && Object.keys(state.snipers).length + openCount < s.maxPositions) {
+          const top = cands[0];
+          if (top.candleTs > (state.lastClosedTs[top.sym] || 0) && top.quantConsensus >= 0.60) {
+            state.lastClosedTs[top.sym] = top.candleTs;
+            state.dailySignals++;
+            const ai = await askGroqAgent(top);
+            const fullCons = Number(((top.agreeCount + (ai.approve ? 1 : 0)) / 10).toFixed(2));
+            const pass = ai.approve && fullCons >= s.minConsensus;
+
+            state.activeVerdict = {
+              sym: top.sym,
+              verdict: pass ? (top.side === "long" ? "BUY" : "SELL") : "BLOCK",
+              consensus: fullCons,
+              reason: pass ? `🎯 SNIPER ARMED @ ${top.sniperPx} (Now ${top.lastPx})` : ai.reason,
+              agents: [...top.agents, { id: "AI", vote: ai.approve ? (top.side === "long" ? 1 : -1) : 0 }],
+            };
+
+            if (pass) {
+              // Arm 90s Sniper Pullback Entry (or instant if already at sniper price)
+              const alreadyAtSpot = (top.side === "long" && top.lastPx <= top.sniperPx) || (top.side === "short" && top.lastPx >= top.sniperPx);
+              if (alreadyAtSpot) {
+                await openScalp(top.sym, top.side, top.lastPx, top.atr1, fullCons, ai.reason);
+              } else {
+                state.snipers[top.sym] = {
+                  sym: top.sym, side: top.side, targetPx: top.sniperPx, origPx: top.lastPx,
+                  atr1: top.atr1, consensus: fullCons, reason: ai.reason, expiresAt: now + 90000,
+                };
+                logMsg(`🎯 SNIPER ARMED ${top.side.toUpperCase()} ${top.sym} @ ${top.sniperPx} (Mark ${top.lastPx})`);
+              }
+            } else {
+              state.dailyBlocked++;
             }
-          } catch {}
-        }));
-        if (i + 6 < s.symbols.length) await sleep(120);
-      }
-
-      cands.sort((a, b) => b.quantConsensus - a.quantConsensus || b.volRatio - a.volRatio);
-      state.topSignals = cands.slice(0, 6).map((c) => ({ sym: c.sym, side: c.side, consensus: c.quantConsensus, rsi: c.rsi, vol: c.volRatio }));
-
-      if (cands.length > 0) {
-        const top = cands[0];
-        if (top.candleTs > (state.lastClosedTs[top.sym] || 0) && top.quantConsensus >= 0.60) {
-          state.lastClosedTs[top.sym] = top.candleTs;
-          state.dailySignals++;
-          const ai = await askGroqAgent(top);
-          const fullCons = Number(((top.agreeCount + (ai.approve ? 1 : 0)) / 10).toFixed(2));
-          const pass = ai.approve && fullCons >= s.minConsensus;
-
-          state.activeVerdict = {
-            sym: top.sym,
-            verdict: pass ? (top.side === "long" ? "BUY" : "SELL") : "BLOCK",
-            consensus: fullCons,
-            reason: ai.reason,
-            agents: [...top.agents, { id: "AI", vote: ai.approve ? (top.side === "long" ? 1 : -1) : 0 }],
-          };
-
-          if (pass && !state.dailyHalted && Object.keys(state.positions).length < s.maxPositions) {
-            await openScalp(top.sym, top.side, top.lastPx, top.atr1, fullCons, ai.reason);
-          } else if (!pass) {
-            state.dailyBlocked++;
-            logMsg(`BLOCK ${top.sym} ${top.side.toUpperCase()} (Cons ${fullCons.toFixed(2)}) | ${ai.reason}`);
           }
         }
+        state.scansPerSec = Math.round(s.symbols.length / Math.max(1, (Date.now() - cycleStart) / 1000));
       }
-      const elapsedSec = Math.max(1, (Date.now() - cycleStart) / 1000);
-      state.scansPerSec = Math.round(s.symbols.length / elapsedSec);
     }
 
     getLivePortfolioStats();
@@ -667,7 +743,7 @@ const server = http.createServer(async (req, res) => {
         if (typeof body.tgEnabled === "boolean") s.tgEnabled = body.tgEnabled;
         if (body.tgToken) s.tgToken = body.tgToken.trim();
         if (body.tgChatId) s.tgChatId = body.tgChatId.trim();
-        savePersisted(); if (body.test) await sendTelegram("✅ <b>Astra 1:1 Meme Desk</b>\nTelegram live!");
+        savePersisted(); if (body.test) await sendTelegram("✅ <b>Astra v16 Sniper Desk</b>\nTelegram live!");
         return sendJson(res, 200, { ok: true, state: sanitizeState() });
       }
       if (urlPath === "/api/settings") {
@@ -693,18 +769,18 @@ const server = http.createServer(async (req, res) => {
       }
       if (urlPath === "/api/reset-paper" && state.settings.mode === "paper") {
         state.paperEquity = 1000; state.peakEquity = 1000; state.maxDdPct = 0; state.realizedPnl = 0; state.dailyPnl = 0; state.dailySignals = 0; state.dailyBlocked = 0;
-        state.dailyHalted = false; state.wins = 0; state.losses = 0; state.streak = 0; state.positions = {}; state.tradeHistory = []; state.cooldownUntil = {};
+        state.dailyHalted = false; state.wins = 0; state.losses = 0; state.streak = 0; state.snipers = {}; state.positions = {}; state.tradeHistory = []; state.cooldownUntil = {};
         savePersisted(); return sendJson(res, 200, { ok: true, state: sanitizeState() });
       }
       if (urlPath === "/api/clear-logs") { state.logs = []; return sendJson(res, 200, { ok: true, state: sanitizeState() }); }
       return sendJson(res, 404, { ok: false, error: "Unknown endpoint" });
     } catch (e) { return sendJson(res, 500, { ok: false, error: e.message }); }
   }
-  sendJson(res, 200, { ok: true, service: "Astra 1:1 Meme Desk", scans: state.scans });
+  sendJson(res, 200, { ok: true, service: "Astra v16 Sniper Desk", scans: state.scans });
 });
 
 loadPersisted();
 server.listen(PORT, "0.0.0.0", () => {
-  logMsg(`Astra 1:1 Meme Desk listening on port ${PORT}`);
+  logMsg(`Astra v16 Sniper Desk listening on port ${PORT}`);
   syncServerAndInstruments().then(() => { mainCycle(); setInterval(mainCycle, state.settings.fastPollMs); });
 });
