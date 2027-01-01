@@ -8,7 +8,7 @@ const OKX_BASE = "https://www.okx.com";
 const DATA_DIR = process.env.RAILWAY_VOLUME_MOUNT_PATH || ".";
 const STATE_FILE = path.join(DATA_DIR, "astra_state.json");
 const SERVER_PIN = (process.env.ASTRA_PIN || "").trim();
-const CONFIG_VERSION = 11;
+const CONFIG_VERSION = 12;
 
 const DEFAULT_30_COINS = [
   "DOGE-USDT-SWAP", "PEPE-USDT-SWAP", "SHIB-USDT-SWAP", "WIF-USDT-SWAP", "BONK-USDT-SWAP",
@@ -80,6 +80,7 @@ const state = {
   tradeHistory: [],
   cooldownUntil: {},
   lastClosedTs: {},
+  lastExitCheckTs: {},
   lastFullScanAt: 0,
   logs: [],
 };
@@ -115,10 +116,10 @@ function loadPersisted() {
       state.dailyBlocked = Number(p.dailyBlocked || 0);
       state.dailyHalted = Boolean(p.dailyHalted);
     }
-    if (p.positions && p.configVersion === CONFIG_VERSION) state.positions = p.positions;
+    if (p.positions && typeof p.positions === "object") state.positions = p.positions;
     if (Array.isArray(p.tradeHistory)) state.tradeHistory = p.tradeHistory;
     if (typeof p.paused === "boolean") state.paused = p.paused;
-    logMsg(`Astra 10-Agent Meme Desk v11 loaded (${state.settings.leverage}x, ${state.settings.symbols.length} meme coins).`);
+    logMsg(`Astra Slot-Aware Desk v12 loaded (${Object.keys(state.positions).length}/${state.settings.maxPositions} open).`);
   } catch (e) { logMsg(`State load warning: ${e.message}`, "WARN"); }
 }
 
@@ -289,13 +290,13 @@ function evaluate9QuantAgents(sym, raw1m, raw5m, tick) {
     { id: "HTF", vote: htfBull ? 1 : htfBear ? -1 : 0 },
   ];
 
-  let bullScore = 0, bearScore = 0;
+  let bullScore = 0, bearScore = 0, bullDirOnly = 0, bearDirOnly = 0;
   for (const a of agents) {
     if (a.id === "SPR" || a.id === "ATR") {
       if (a.vote > 0) { bullScore++; bearScore++; }
     } else {
-      if (a.vote > 0) bullScore++;
-      else if (a.vote < 0) bearScore++;
+      if (a.vote > 0) { bullScore++; bullDirOnly++; }
+      else if (a.vote < 0) { bearScore++; bearDirOnly++; }
     }
   }
 
@@ -307,38 +308,64 @@ function evaluate9QuantAgents(sym, raw1m, raw5m, tick) {
     sym, candleTs: last.ts, lastPx, atr1, atrPct, rsi: rsi1, volRatio, spreadBps,
     macdHist: histNow, ema9: e9, ema21: e21,
     htfBias: htfBull ? "BULL" : htfBear ? "BEAR" : "FLAT",
-    side, agreeCount, quantConsensus, agents,
+    side, agreeCount, bullDirOnly, bearDirOnly, quantConsensus, agents,
   };
 }
 
-async function askGroqAgent(sig) {
+async function callGroqJSON(systemPrompt, userPrompt) {
   const s = state.settings;
-  if (!s.useAi || !s.groqKey) return { approve: true, confidence: 75, reason: "Quant consensus active." };
-  if (Date.now() - state.lastGroqAt < 6000) return { approve: true, confidence: 72, reason: "Rate-shield fast pass." };
+  if (!s.useAi || !s.groqKey) return null;
+  if (Date.now() - state.lastGroqAt < 6000) return null;
   state.lastGroqAt = Date.now();
 
   const modelName = (s.groqModel || "openai/gpt-oss-20b").trim();
   const reqBody = {
     model: modelName,
-    messages: [
-      { role: "system", content: "Crypto perpetuals scalp risk AI. Reply ONLY raw JSON: {\"approve\":true|false,\"confidence\":0-100,\"reason\":\"short\"}" },
-      { role: "user", content: `${sig.sym} 1m scalp ${sig.side.toUpperCase()} | Quant=${sig.agreeCount}/9 | 5mTrend=${sig.htfBias} | RSI=${sig.rsi.toFixed(1)} | ATR=${sig.atrPct.toFixed(2)}% | Vol=${sig.volRatio.toFixed(2)}x | Spread=${sig.spreadBps.toFixed(1)}bps.` },
-    ],
+    messages: [{ role: "system", content: systemPrompt }, { role: "user", content: userPrompt }],
     temperature: 0.1, max_completion_tokens: 700, response_format: { type: "json_object" },
   };
   if (modelName.includes("gpt-oss")) { reqBody.reasoning_effort = "low"; reqBody.include_reasoning = false; }
 
+  const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+    method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${s.groqKey}` }, body: JSON.stringify(reqBody),
+  });
+  const json = await res.json();
+  if (!res.ok || json.error) throw new Error(json?.error?.message || `HTTP ${res.status}`);
+  return JSON.parse((json.choices?.[0]?.message?.content || "{}").trim());
+}
+
+async function askGroqEntry(sig) {
+  const s = state.settings;
+  if (!s.useAi || !s.groqKey) return { approve: true, confidence: 75, reason: "Quant consensus active." };
   try {
-    const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
-      method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${s.groqKey}` }, body: JSON.stringify(reqBody),
-    });
-    const json = await res.json();
-    if (!res.ok || json.error) throw new Error(json?.error?.message || `HTTP ${res.status}`);
-    const parsed = JSON.parse((json.choices?.[0]?.message?.content || "{}").trim());
+    const parsed = await callGroqJSON(
+      'Crypto perpetuals entry AI. Reply ONLY raw JSON: {"approve":true|false,"confidence":0-100,"reason":"short"}',
+      `ENTRY CHECK: ${sig.sym} 1m ${sig.side.toUpperCase()} | Quant=${sig.agreeCount}/9 | 5mTrend=${sig.htfBias} | RSI=${sig.rsi.toFixed(1)} | ATR=${sig.atrPct.toFixed(2)}% | Vol=${sig.volRatio.toFixed(2)}x | Spread=${sig.spreadBps.toFixed(1)}bps.`
+    );
+    if (!parsed) return { approve: true, confidence: 72, reason: "Rate-shield fast pass." };
     const conf = Number(parsed.confidence || 50);
     return { approve: Boolean(parsed.approve) && conf >= 58, confidence: conf, reason: String(parsed.reason || "OK") };
   } catch (e) {
     return { approve: true, confidence: 65, reason: `Groq fallback: ${e.message}` };
+  }
+}
+
+async function askGroqExit(pos, sig, oppVotes) {
+  const s = state.settings;
+  const R = pos.slDist || pos.entryPx * 0.0065;
+  const curR = ((pos.side === "long" ? 1 : -1) * (sig.lastPx - pos.entryPx)) / R;
+  if (!s.useAi || !s.groqKey) {
+    return { exitNow: oppVotes >= 6, reason: `Strong opposite reversal (${oppVotes}/7 dir agents)` };
+  }
+  try {
+    const parsed = await callGroqJSON(
+      'Crypto perpetuals EXIT risk AI. Reply ONLY raw JSON: {"exitNow":true|false,"reason":"short"}',
+      `OPEN ${pos.side.toUpperCase()} ${pos.instId} | Entry=${pos.entryPx} Now=${sig.lastPx} (${curR.toFixed(2)}R) | Opposite Agents=${oppVotes}/7 | 5mTrend=${sig.htfBias} | RSI=${sig.rsi.toFixed(1)}. Exit early or Hold?`
+    );
+    if (!parsed) return { exitNow: false, reason: "Rate-shield hold." };
+    return { exitNow: Boolean(parsed.exitNow), reason: String(parsed.reason || "Reversal check") };
+  } catch (e) {
+    return { exitNow: false, reason: `Groq fallback hold: ${e.message}` };
   }
 }
 
@@ -464,16 +491,16 @@ async function closeScalp(instId, exitPx, reason) {
 
 async function manageOpenScalp(instId, markPx) {
   const pos = state.positions[instId];
-  if (!pos) return;
+  if (!pos) return false;
   const inst = state.instruments[instId] || { tickSz: 0.0001 };
 
   if ((pos.side === "long" && markPx >= pos.tpPx) || (pos.side === "short" && markPx <= pos.tpPx)) {
     await closeScalp(instId, pos.tpPx, "Take Profit (+2.2R)");
-    return;
+    return true;
   }
   if (state.settings.mode === "paper" && ((pos.side === "long" && markPx <= pos.slPx) || (pos.side === "short" && markPx >= pos.slPx))) {
     await closeScalp(instId, pos.slPx, pos.beLocked ? "Profit Lock Trail Hit" : "Stop Loss Hit");
-    return;
+    return true;
   }
 
   const R = pos.slDist || pos.entryPx * 0.0065;
@@ -500,10 +527,53 @@ async function manageOpenScalp(instId, markPx) {
     }
   }
   if (upd) { await syncExchangeSL(instId, pos.side, pos.szStr, pos.slPx); savePersisted(); }
+  return false;
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let scanning = false;
+
+async function evaluateOpenPositionExits(tickMap) {
+  const s = state.settings;
+  const openSyms = Object.keys(state.positions);
+  for (const sym of openSyms) {
+    const pos = state.positions[sym], tk = tickMap[sym];
+    if (!pos || !tk) continue;
+    try {
+      const [raw1m, raw5m] = await Promise.all([
+        okxPublic(`/api/v5/market/candles?instId=${sym}&bar=${s.timeframe}&limit=60`),
+        okxPublic(`/api/v5/market/candles?instId=${sym}&bar=${s.trendTimeframe}&limit=60`),
+      ]);
+      const sig = evaluate9QuantAgents(sym, raw1m, raw5m, tk);
+      state.marketData[sym] = sig;
+
+      const oppVotes = pos.side === "long" ? sig.bearDirOnly : sig.bullDirOnly;
+      const ageSec = (Date.now() - (pos.openedAt || 0)) / 1000;
+
+      // Update wheel to show active trade status (0 AI signals wasted!)
+      state.activeVerdict = {
+        sym,
+        verdict: pos.side === "long" ? "BUY" : "SELL",
+        consensus: sig.quantConsensus,
+        reason: `HOLDING (${openSyms.length}/${s.maxPositions} full) • Opp=${oppVotes}/7`,
+        agents: [...sig.agents, { id: "AI", vote: pos.side === "long" ? 1 : -1 }],
+      };
+
+      // Only send a signal to Groq AI for EXIT if >= 4/7 directional agents flip against this open trade
+      if (ageSec >= 90 && oppVotes >= 4 && sig.candleTs > (state.lastExitCheckTs[sym] || 0)) {
+        state.lastExitCheckTs[sym] = sig.candleTs;
+        state.dailySignals++;
+        const ex = await askGroqExit(pos, sig, oppVotes);
+        if (ex.exitNow) {
+          state.activeVerdict = { sym, verdict: "BLOCK", consensus: sig.quantConsensus, reason: `AI EXIT: ${ex.reason}`, agents: sig.agents };
+          await closeScalp(sym, sig.lastPx, `AI Exit: ${ex.reason}`);
+        } else {
+          logMsg(`AI HOLD ${sym}: ${ex.reason} (opp ${oppVotes}/7)`);
+        }
+      }
+    } catch {}
+  }
+}
 
 async function mainCycle() {
   if (state.paused || scanning) return;
@@ -537,58 +607,65 @@ async function mainCycle() {
     const now = Date.now();
     if (now - state.lastFullScanAt >= s.scanIntervalMs) {
       state.lastFullScanAt = now;
-      const cands = [];
+      const openCount = Object.keys(state.positions).length;
 
-      for (let i = 0; i < s.symbols.length; i += 6) {
-        const batch = s.symbols.slice(i, i + 6);
-        await Promise.all(batch.map(async (sym) => {
-          try {
-            const tk = tickMap[sym];
-            if (!tk) return;
-            const [raw1m, raw5m] = await Promise.all([
-              okxPublic(`/api/v5/market/candles?instId=${sym}&bar=${s.timeframe}&limit=60`),
-              okxPublic(`/api/v5/market/candles?instId=${sym}&bar=${s.trendTimeframe}&limit=60`),
-            ]);
-            const sig = evaluate9QuantAgents(sym, raw1m, raw5m, tk);
-            state.marketData[sym] = sig;
-            if (sig.quantConsensus >= 0.60 && !state.positions[sym] && now >= (state.cooldownUntil[sym] || 0)) {
-              cands.push(sig);
+      // Always monitor open positions for AI Exit signals first
+      if (openCount > 0) await evaluateOpenPositionExits(tickMap);
+
+      // ONLY scan all 30 meme coins & send entry signals to Groq when a slot is FREE!
+      if (Object.keys(state.positions).length < s.maxPositions && !state.dailyHalted) {
+        const cands = [];
+        for (let i = 0; i < s.symbols.length; i += 6) {
+          const batch = s.symbols.slice(i, i + 6);
+          await Promise.all(batch.map(async (sym) => {
+            try {
+              if (state.positions[sym]) return;
+              const tk = tickMap[sym];
+              if (!tk) return;
+              const [raw1m, raw5m] = await Promise.all([
+                okxPublic(`/api/v5/market/candles?instId=${sym}&bar=${s.timeframe}&limit=60`),
+                okxPublic(`/api/v5/market/candles?instId=${sym}&bar=${s.trendTimeframe}&limit=60`),
+              ]);
+              const sig = evaluate9QuantAgents(sym, raw1m, raw5m, tk);
+              state.marketData[sym] = sig;
+              if (sig.quantConsensus >= 0.60 && now >= (state.cooldownUntil[sym] || 0)) cands.push(sig);
+            } catch {}
+          }));
+          if (i + 6 < s.symbols.length) await sleep(120);
+        }
+
+        cands.sort((a, b) => b.quantConsensus - a.quantConsensus || b.volRatio - a.volRatio);
+        state.topSignals = cands.slice(0, 6).map((c) => ({ sym: c.sym, side: c.side, consensus: c.quantConsensus, rsi: c.rsi, vol: c.volRatio }));
+
+        if (cands.length > 0) {
+          const top = cands[0];
+          if (top.candleTs > (state.lastClosedTs[top.sym] || 0) && top.quantConsensus >= 0.60) {
+            state.lastClosedTs[top.sym] = top.candleTs;
+            state.dailySignals++;
+            const ai = await askGroqEntry(top);
+            const fullCons = Number(((top.agreeCount + (ai.approve ? 1 : 0)) / 10).toFixed(2));
+            const pass = ai.approve && fullCons >= s.minConsensus;
+
+            state.activeVerdict = {
+              sym: top.sym,
+              verdict: pass ? (top.side === "long" ? "BUY" : "SELL") : "BLOCK",
+              consensus: fullCons,
+              reason: ai.reason,
+              agents: [...top.agents, { id: "AI", vote: ai.approve ? (top.side === "long" ? 1 : -1) : 0 }],
+            };
+
+            if (pass && Object.keys(state.positions).length < s.maxPositions) {
+              await openScalp(top.sym, top.side, top.lastPx, top.atr1, fullCons, ai.reason);
+            } else if (!pass) {
+              state.dailyBlocked++;
+              logMsg(`BLOCK ${top.sym} ${top.side.toUpperCase()} (${fullCons.toFixed(2)}) | ${ai.reason}`);
             }
-          } catch {}
-        }));
-        if (i + 6 < s.symbols.length) await sleep(120);
-      }
-
-      cands.sort((a, b) => b.quantConsensus - a.quantConsensus || b.volRatio - a.volRatio);
-      state.topSignals = cands.slice(0, 6).map((c) => ({ sym: c.sym, side: c.side, consensus: c.quantConsensus, rsi: c.rsi, vol: c.volRatio }));
-
-      if (cands.length > 0) {
-        const top = cands[0];
-        if (top.candleTs > (state.lastClosedTs[top.sym] || 0) && top.quantConsensus >= 0.60) {
-          state.lastClosedTs[top.sym] = top.candleTs;
-          state.dailySignals++;
-          const ai = await askGroqAgent(top);
-          const fullCons = Number(((top.agreeCount + (ai.approve ? 1 : 0)) / 10).toFixed(2));
-          const pass = ai.approve && fullCons >= s.minConsensus;
-
-          state.activeVerdict = {
-            sym: top.sym,
-            verdict: pass ? (top.side === "long" ? "BUY" : "SELL") : "BLOCK",
-            consensus: fullCons,
-            reason: ai.reason,
-            agents: [...top.agents, { id: "AI", vote: ai.approve ? (top.side === "long" ? 1 : -1) : 0 }],
-          };
-
-          if (pass && !state.dailyHalted && Object.keys(state.positions).length < s.maxPositions) {
-            await openScalp(top.sym, top.side, top.lastPx, top.atr1, fullCons, ai.reason);
-          } else if (!pass) {
-            state.dailyBlocked++;
-            logMsg(`BLOCK ${top.sym} ${top.side.toUpperCase()} (Cons ${fullCons.toFixed(2)}) | ${ai.reason}`);
           }
         }
+        state.scansPerSec = Math.round(s.symbols.length / Math.max(1, (Date.now() - cycleStart) / 1000));
+      } else {
+        state.scansPerSec = openCount; // Only polling open positions — 0 signals wasted!
       }
-      const elapsedSec = Math.max(1, (Date.now() - cycleStart) / 1000);
-      state.scansPerSec = Math.round(s.symbols.length / elapsedSec);
     }
 
     getLivePortfolioStats();
@@ -655,7 +732,7 @@ const server = http.createServer(async (req, res) => {
         if (typeof body.tgEnabled === "boolean") s.tgEnabled = body.tgEnabled;
         if (body.tgToken) s.tgToken = body.tgToken.trim();
         if (body.tgChatId) s.tgChatId = body.tgChatId.trim();
-        savePersisted(); if (body.test) await sendTelegram("✅ <b>Astra 10-Agent Meme Desk</b>\nTelegram live!");
+        savePersisted(); if (body.test) await sendTelegram("✅ <b>Astra Slot-Aware Meme Desk</b>\nTelegram live!");
         return sendJson(res, 200, { ok: true, state: sanitizeState() });
       }
       if (urlPath === "/api/settings") {
@@ -688,11 +765,11 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 404, { ok: false, error: "Unknown endpoint" });
     } catch (e) { return sendJson(res, 500, { ok: false, error: e.message }); }
   }
-  sendJson(res, 200, { ok: true, service: "Astra 10-Agent Meme Desk", scans: state.scans });
+  sendJson(res, 200, { ok: true, service: "Astra Slot-Aware Meme Desk", scans: state.scans });
 });
 
 loadPersisted();
 server.listen(PORT, "0.0.0.0", () => {
-  logMsg(`Astra 10-Agent Meme Desk listening on port ${PORT}`);
+  logMsg(`Astra Slot-Aware Meme Desk listening on port ${PORT}`);
   syncServerAndInstruments().then(() => { mainCycle(); setInterval(mainCycle, state.settings.fastPollMs); });
 });
