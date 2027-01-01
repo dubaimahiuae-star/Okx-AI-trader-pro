@@ -7,6 +7,7 @@ const PORT = Number(process.env.PORT || 8080);
 const OKX_BASE = "https://www.okx.com";
 const DATA_DIR = process.env.RAILWAY_VOLUME_MOUNT_PATH || ".";
 const STATE_FILE = path.join(DATA_DIR, "astra_state.json");
+const SERVER_PIN = (process.env.ASTRA_PIN || "").trim();
 const CONFIG_VERSION = 11;
 
 const DEFAULT_30_COINS = [
@@ -34,11 +35,14 @@ const DEFAULT_SETTINGS = {
   trendTimeframe: "5m",
   leverage: 5,
   maxPositions: 2,
-  allocPct: 45,          // 2 * 45% = 90% max margin used
-  minConsensus: 0.70,    // 7/10 agents must agree
+  allocPct: 45,
+  minConsensus: 0.70,
   slAtrMult: 1.8,
   minSlPct: 0.65,
-  maxSlPct: 1.50,        // Meme-coin safe SL cap (TP = 2.2x = up to 3.30%)
+  maxSlPct: 1.50,
+  tpRewardMult: 2.2,
+  cooldownMin: 5,
+  dailySignalTarget: 300,
   dailyMaxLossPct: 8.0,
   fastPollMs: 5000,
   scanIntervalMs: 15000,
@@ -71,7 +75,7 @@ const state = {
   instruments: {},
   marketData: {},
   topSignals: [],
-  activeVerdict: { sym: "BTC-USDT-SWAP", verdict: "SCAN", consensus: 0, reason: "Scanning 30 coins...", agents: [] },
+  activeVerdict: { sym: "DOGE-USDT-SWAP", verdict: "SCAN", consensus: 0, reason: "Scanning 30 meme coins...", agents: [] },
   positions: {},
   tradeHistory: [],
   cooldownUntil: {},
@@ -114,7 +118,7 @@ function loadPersisted() {
     if (p.positions && p.configVersion === CONFIG_VERSION) state.positions = p.positions;
     if (Array.isArray(p.tradeHistory)) state.tradeHistory = p.tradeHistory;
     if (typeof p.paused === "boolean") state.paused = p.paused;
-    logMsg(`Astra 10-Agent Desk v10 loaded (${state.settings.leverage}x, target ${state.settings.dailySignalTarget} sig/day).`);
+    logMsg(`Astra 10-Agent Meme Desk v11 loaded (${state.settings.leverage}x, ${state.settings.symbols.length} meme coins).`);
   } catch (e) { logMsg(`State load warning: ${e.message}`, "WARN"); }
 }
 
@@ -250,7 +254,6 @@ function computeRSI(closes, len = 14) {
   return al === 0 ? 100 : 100 - 100 / (1 + ag / al);
 }
 
-// ---------------- 10-AGENT CONSENSUS EVALUATOR (9 QUANT + GROQ AI) ----------------
 function evaluate9QuantAgents(sym, raw1m, raw5m, tick) {
   const c1 = parseClosedCandles(raw1m), c5 = parseClosedCandles(raw5m);
   if (c1.length < 40 || c5.length < 40) throw new Error("Insufficient candles");
@@ -261,7 +264,7 @@ function evaluate9QuantAgents(sym, raw1m, raw5m, tick) {
   const cl1 = c1.map((x) => x.c), v1 = c1.map((x) => x.v);
   const ema9 = computeEMA(cl1, 9), ema21 = computeEMA(cl1, 21);
   const rsi1 = computeRSI(cl1, 14), { histNow, histPrev } = computeMACD(cl1);
-  const atrs1 = computeWilderATR(c1, 14), atr1 = atrs1[atrs1.length - 1] || lastPx * 0.003;
+  const atrs1 = computeWilderATR(c1, 14), atr1 = atrs1[atrs1.length - 1] || lastPx * 0.004;
   const atrPct = (atr1 / lastPx) * 100;
 
   const cl5 = c5.map((x) => x.c), e9_5 = computeEMA(cl5, 9), e21_5 = computeEMA(cl5, 21);
@@ -281,8 +284,8 @@ function evaluate9QuantAgents(sym, raw1m, raw5m, tick) {
     { id: "VOL", vote: volRatio >= 1.15 ? (last.c >= last.o ? 1 : -1) : 0 },
     { id: "BRK", vote: last.c > hi15 * 0.999 ? 1 : last.c < lo15 * 1.001 ? -1 : 0 },
     { id: "BODY", vote: bodyRatio >= 0.48 ? (last.c > last.o ? 1 : -1) : 0 },
-    { id: "SPR", vote: spreadBps <= 6.0 ? 2 : -2 }, // liquidity filter
-    { id: "ATR", vote: atrPct >= 0.14 && atrPct <= 1.8 ? 2 : -2 }, // volatility filter
+    { id: "SPR", vote: spreadBps <= 8.0 ? 2 : -2 },
+    { id: "ATR", vote: atrPct >= 0.14 && atrPct <= 2.5 ? 2 : -2 },
     { id: "HTF", vote: htfBull ? 1 : htfBear ? -1 : 0 },
   ];
 
@@ -298,7 +301,7 @@ function evaluate9QuantAgents(sym, raw1m, raw5m, tick) {
 
   const side = bullScore >= bearScore ? "long" : "short";
   const agreeCount = Math.max(bullScore, bearScore);
-  const quantConsensus = Number((agreeCount / 10).toFixed(2)); // out of 10 (10th is Groq AI)
+  const quantConsensus = Number((agreeCount / 10).toFixed(2));
 
   return {
     sym, candleTs: last.ts, lastPx, atr1, atrPct, rsi: rsi1, volRatio, spreadBps,
@@ -339,7 +342,6 @@ async function askGroqAgent(sig) {
   }
 }
 
-// ---------------- OKX EXECUTION & 2.2R TP/SL ----------------
 async function placeOkxMarket(instId, orderSide, szStr, posSideForHedge, reduceOnlyNet) {
   if (state.settings.mode === "paper") return null;
   const body = { instId, tdMode: "isolated", side: orderSide, ordType: "market", sz: szStr };
@@ -409,7 +411,7 @@ async function openScalp(instId, side, price, atr1, consensus, reason) {
   if (s.mode !== "paper") fillPx = (await placeOkxMarket(instId, side === "long" ? "buy" : "sell", szStr, side, false)) || price;
   else state.paperEquity -= sz * inst.ctVal * fillPx * 0.0005;
 
-  const slDist = Math.min(fillPx * (s.maxSlPct / 100), Math.max(fillPx * (s.minSlPct / 100), s.slAtrMult * (atr1 || fillPx * 0.004)));
+  const slDist = Math.min(fillPx * (s.maxSlPct / 100), Math.max(fillPx * (s.minSlPct / 100), s.slAtrMult * (atr1 || fillPx * 0.006)));
   const tpDist = slDist * s.tpRewardMult;
   const slPx = Number(formatTick(side === "long" ? fillPx - slDist : fillPx + slDist, inst.tickSz));
   const tpPx = Number(formatTick(side === "long" ? fillPx + tpDist : fillPx - tpDist, inst.tickSz));
@@ -465,18 +467,16 @@ async function manageOpenScalp(instId, markPx) {
   if (!pos) return;
   const inst = state.instruments[instId] || { tickSz: 0.0001 };
 
-  // TP Hit
   if ((pos.side === "long" && markPx >= pos.tpPx) || (pos.side === "short" && markPx <= pos.tpPx)) {
     await closeScalp(instId, pos.tpPx, "Take Profit (+2.2R)");
     return;
   }
-  // SL Hit (Paper; on Live OKX exchange algo executes SL)
   if (state.settings.mode === "paper" && ((pos.side === "long" && markPx <= pos.slPx) || (pos.side === "short" && markPx >= pos.slPx))) {
     await closeScalp(instId, pos.slPx, pos.beLocked ? "Profit Lock Trail Hit" : "Stop Loss Hit");
     return;
   }
 
-  const R = pos.slDist || pos.entryPx * 0.005;
+  const R = pos.slDist || pos.entryPx * 0.0065;
   let upd = false;
   if (pos.side === "long") {
     if (markPx > pos.highPx) pos.highPx = markPx;
@@ -632,7 +632,7 @@ const server = http.createServer(async (req, res) => {
       if (urlPath === "/api/state" && req.method === "GET") return sendJson(res, 200, { ok: true, state: sanitizeState() });
       if (urlPath === "/api/candles" && req.method === "GET") {
         const u = new URL(fullUrl, "http://localhost");
-        const instId = u.searchParams.get("instId") || "BTC-USDT-SWAP", bar = u.searchParams.get("bar") || "1m";
+        const instId = u.searchParams.get("instId") || "DOGE-USDT-SWAP", bar = u.searchParams.get("bar") || "1m";
         const raw = await okxPublic(`/api/v5/market/candles?instId=${instId}&bar=${bar}&limit=100`);
         return sendJson(res, 200, { ok: true, candles: [...raw].reverse().map((c) => ({ ts: Number(c[0]), o: Number(c[1]), h: Number(c[2]), l: Number(c[3]), c: Number(c[4]), v: Number(c[5]) })) });
       }
@@ -655,7 +655,7 @@ const server = http.createServer(async (req, res) => {
         if (typeof body.tgEnabled === "boolean") s.tgEnabled = body.tgEnabled;
         if (body.tgToken) s.tgToken = body.tgToken.trim();
         if (body.tgChatId) s.tgChatId = body.tgChatId.trim();
-        savePersisted(); if (body.test) await sendTelegram("✅ <b>Astra 10-Agent Desk</b>\nTelegram live!");
+        savePersisted(); if (body.test) await sendTelegram("✅ <b>Astra 10-Agent Meme Desk</b>\nTelegram live!");
         return sendJson(res, 200, { ok: true, state: sanitizeState() });
       }
       if (urlPath === "/api/settings") {
@@ -688,11 +688,11 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 404, { ok: false, error: "Unknown endpoint" });
     } catch (e) { return sendJson(res, 500, { ok: false, error: e.message }); }
   }
-  sendJson(res, 200, { ok: true, service: "Astra 10-Agent Trading Desk", scans: state.scans });
+  sendJson(res, 200, { ok: true, service: "Astra 10-Agent Meme Desk", scans: state.scans });
 });
 
 loadPersisted();
 server.listen(PORT, "0.0.0.0", () => {
-  logMsg(`Astra 10-Agent Desk listening on port ${PORT}`);
+  logMsg(`Astra 10-Agent Meme Desk listening on port ${PORT}`);
   syncServerAndInstruments().then(() => { mainCycle(); setInterval(mainCycle, state.settings.fastPollMs); });
 });
