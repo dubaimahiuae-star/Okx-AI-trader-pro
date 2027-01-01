@@ -8,7 +8,7 @@ const OKX_BASE = "https://www.okx.com";
 const DATA_DIR = process.env.RAILWAY_VOLUME_MOUNT_PATH || ".";
 const STATE_FILE = path.join(DATA_DIR, "astra_state.json");
 const SERVER_PIN = (process.env.ASTRA_PIN || "").trim();
-const CONFIG_VERSION = 11;
+const CONFIG_VERSION = 13;
 
 const DEFAULT_30_COINS = [
   "DOGE-USDT-SWAP", "PEPE-USDT-SWAP", "SHIB-USDT-SWAP", "WIF-USDT-SWAP", "BONK-USDT-SWAP",
@@ -26,24 +26,24 @@ const DEFAULT_SETTINGS = {
   okxPass: process.env.OKX_PASSWORD || "",
   groqKey: process.env.GROQ_API_KEY || "",
   groqModel: process.env.GROQ_MODEL || "openai/gpt-oss-20b",
-  useAi: (process.env.USE_GROQ_AI || "true") === "true",
+  useAi: (process.env.USE_GROQ_AI || "false") === "true",
   tgEnabled: (process.env.TG_ENABLED || "false") === "true",
   tgToken: process.env.TG_TOKEN || "",
   tgChatId: process.env.TG_CHAT_ID || "",
   symbols: DEFAULT_30_COINS,
   timeframe: "1m",
-  trendTimeframe: "5m",
+  trendTimeframe: "15m",
   leverage: 5,
   maxPositions: 2,
-  allocPct: 45,
+  allocPct: 28,           // Safer 28% per slot (max 56% used, cuts losses from -$18 to -$10)
   minConsensus: 0.70,
   slAtrMult: 1.8,
-  minSlPct: 0.65,
-  maxSlPct: 1.50,
-  tpRewardMult: 2.2,
-  cooldownMin: 5,
+  minSlPct: 0.70,
+  maxSlPct: 1.40,
+  tpRewardMult: 2.4,      // 2.4:1 TP to SL
+  cooldownMin: 10,        // Cooldown after ANY close (prevents chasing FARTCOIN tops)
   dailySignalTarget: 300,
-  dailyMaxLossPct: 8.0,
+  dailyMaxLossPct: 6.0,
   fastPollMs: 5000,
   scanIntervalMs: 15000,
 };
@@ -72,10 +72,11 @@ const state = {
   posMode: "net_mode",
   timeOffsetMs: 0,
   lastGroqAt: 0,
+  btcBias: "FLAT",
   instruments: {},
   marketData: {},
   topSignals: [],
-  activeVerdict: { sym: "DOGE-USDT-SWAP", verdict: "SCAN", consensus: 0, reason: "Scanning 30 meme coins...", agents: [] },
+  activeVerdict: { sym: "DOGE-USDT-SWAP", verdict: "SCAN", consensus: 0, reason: "Calibrating 15m macro + BTC filter...", agents: [] },
   positions: {},
   tradeHistory: [],
   cooldownUntil: {},
@@ -89,7 +90,19 @@ function loadPersisted() {
     if (!fs.existsSync(STATE_FILE)) return;
     const p = JSON.parse(fs.readFileSync(STATE_FILE, "utf8"));
     if (p.settings) {
-      const migrated = p.configVersion === CONFIG_VERSION ? p.settings : { ...p.settings, ...DEFAULT_SETTINGS };
+      const migrated = p.configVersion === CONFIG_VERSION
+        ? p.settings
+        : {
+            ...p.settings,
+            symbols: DEFAULT_30_COINS,
+            trendTimeframe: "15m",
+            allocPct: 28,
+            minSlPct: 0.70,
+            maxSlPct: 1.40,
+            tpRewardMult: 2.4,
+            cooldownMin: 10,
+            dailyMaxLossPct: 6.0,
+          };
       state.settings = {
         ...DEFAULT_SETTINGS,
         ...migrated,
@@ -115,10 +128,10 @@ function loadPersisted() {
       state.dailyBlocked = Number(p.dailyBlocked || 0);
       state.dailyHalted = Boolean(p.dailyHalted);
     }
-    if (p.positions && p.configVersion === CONFIG_VERSION) state.positions = p.positions;
+    if (p.positions && typeof p.positions === "object") state.positions = p.positions;
     if (Array.isArray(p.tradeHistory)) state.tradeHistory = p.tradeHistory;
     if (typeof p.paused === "boolean") state.paused = p.paused;
-    logMsg(`Astra 10-Agent Meme Desk v11 loaded (${state.settings.leverage}x, ${state.settings.symbols.length} meme coins).`);
+    logMsg(`Astra v13 Pro Macro-Filtered Engine loaded (28% margin, 2.4R TP, BTC+15m Guard).`);
   } catch (e) { logMsg(`State load warning: ${e.message}`, "WARN"); }
 }
 
@@ -254,9 +267,10 @@ function computeRSI(closes, len = 14) {
   return al === 0 ? 100 : 100 - 100 / (1 + ag / al);
 }
 
-function evaluate9QuantAgents(sym, raw1m, raw5m, tick) {
-  const c1 = parseClosedCandles(raw1m), c5 = parseClosedCandles(raw5m);
-  if (c1.length < 40 || c5.length < 40) throw new Error("Insufficient candles");
+// ---------------- PRO 10-AGENT EVALUATOR WITH 15m MACRO + BTC + ANTI-CHASE ----------------
+function evaluate9QuantAgents(sym, raw1m, raw15m, tick, btcBias) {
+  const c1 = parseClosedCandles(raw1m), c15 = parseClosedCandles(raw15m);
+  if (c1.length < 40 || c15.length < 60) throw new Error("Insufficient candles");
 
   const lastPx = Number(tick.last), ask = Number(tick.askPx || lastPx), bid = Number(tick.bidPx || lastPx);
   const spreadBps = lastPx > 0 ? ((ask - bid) / lastPx) * 10000 : 0;
@@ -267,9 +281,11 @@ function evaluate9QuantAgents(sym, raw1m, raw5m, tick) {
   const atrs1 = computeWilderATR(c1, 14), atr1 = atrs1[atrs1.length - 1] || lastPx * 0.004;
   const atrPct = (atr1 / lastPx) * 100;
 
-  const cl5 = c5.map((x) => x.c), e9_5 = computeEMA(cl5, 9), e21_5 = computeEMA(cl5, 21);
-  const htfBull = e9_5[e9_5.length - 1] > e21_5[e21_5.length - 1] && cl5[cl5.length - 1] > e21_5[e21_5.length - 1];
-  const htfBear = e9_5[e9_5.length - 1] < e21_5[e21_5.length - 1] && cl5[cl5.length - 1] < e21_5[e21_5.length - 1];
+  // 15m Macro Trend Filter (prevents counter-trend shorts like POPCAT/PEPE/JELLYJELLY!)
+  const cl15 = c15.map((x) => x.c), e21_15 = computeEMA(cl15, 21), e55_15 = computeEMA(cl15, 55);
+  const c15c = cl15[cl15.length - 1], e21_15v = e21_15[e21_15.length - 1], e55_15v = e55_15[e55_15.length - 1];
+  const htfBull = c15c > e21_15v && e21_15v >= e55_15v * 0.999;
+  const htfBear = c15c < e21_15v && e21_15v <= e55_15v * 1.001;
 
   const last = c1[c1.length - 1], prevWin = c1.slice(-16, -1);
   const hi15 = Math.max(...prevWin.map((x) => x.h)), lo15 = Math.min(...prevWin.map((x) => x.l));
@@ -277,15 +293,19 @@ function evaluate9QuantAgents(sym, raw1m, raw5m, tick) {
   const bodyRatio = (last.h - last.l) > 0 ? Math.abs(last.c - last.o) / (last.h - last.l) : 0;
 
   const e9 = ema9[ema9.length - 1], e21 = ema21[ema21.length - 1];
+  // Anti-chase filter: reject if price already stretched > 1.8x ATR1m away from EMA21!
+  const extAtr = atr1 > 0 ? Math.abs(last.c - e21) / atr1 : 0;
+  const notOverExtended = extAtr <= 1.8;
+
   const agents = [
     { id: "EMA", vote: e9 > e21 && last.c > e9 ? 1 : e9 < e21 && last.c < e9 ? -1 : 0 },
     { id: "MACD", vote: histNow > histPrev && histNow > 0 ? 1 : histNow < histPrev && histNow < 0 ? -1 : 0 },
-    { id: "RSI", vote: rsi1 >= 48 && rsi1 <= 68 ? 1 : rsi1 <= 52 && rsi1 >= 32 ? -1 : 0 },
+    { id: "RSI", vote: rsi1 >= 46 && rsi1 <= 65 ? 1 : rsi1 <= 54 && rsi1 >= 35 ? -1 : 0 },
     { id: "VOL", vote: volRatio >= 1.15 ? (last.c >= last.o ? 1 : -1) : 0 },
     { id: "BRK", vote: last.c > hi15 * 0.999 ? 1 : last.c < lo15 * 1.001 ? -1 : 0 },
-    { id: "BODY", vote: bodyRatio >= 0.48 ? (last.c > last.o ? 1 : -1) : 0 },
-    { id: "SPR", vote: spreadBps <= 8.0 ? 2 : -2 },
-    { id: "ATR", vote: atrPct >= 0.14 && atrPct <= 2.5 ? 2 : -2 },
+    { id: "BODY", vote: bodyRatio >= 0.45 ? (last.c > last.o ? 1 : -1) : 0 },
+    { id: "SPR", vote: spreadBps <= 7.0 && notOverExtended ? 2 : -2 },
+    { id: "ATR", vote: atrPct >= 0.16 && atrPct <= 2.4 ? 2 : -2 },
     { id: "HTF", vote: htfBull ? 1 : htfBear ? -1 : 0 },
   ];
 
@@ -300,12 +320,17 @@ function evaluate9QuantAgents(sym, raw1m, raw5m, tick) {
   }
 
   const side = bullScore >= bearScore ? "long" : "short";
+  // Hard Macro & BTC Gate: NEVER short in a 15m/BTC uptrend, NEVER long in a 15m/BTC downtrend!
+  const macroAligned = side === "long"
+    ? (htfBull && btcBias !== "BEAR")
+    : (htfBear && btcBias !== "BULL");
+
   const agreeCount = Math.max(bullScore, bearScore);
-  const quantConsensus = Number((agreeCount / 10).toFixed(2));
+  const quantConsensus = macroAligned && notOverExtended ? Number((agreeCount / 10).toFixed(2)) : Number(((agreeCount - 2) / 10).toFixed(2));
 
   return {
     sym, candleTs: last.ts, lastPx, atr1, atrPct, rsi: rsi1, volRatio, spreadBps,
-    macdHist: histNow, ema9: e9, ema21: e21,
+    macdHist: histNow, ema9: e9, ema21: e21, extAtr, macroAligned,
     htfBias: htfBull ? "BULL" : htfBear ? "BEAR" : "FLAT",
     side, agreeCount, quantConsensus, agents,
   };
@@ -313,16 +338,16 @@ function evaluate9QuantAgents(sym, raw1m, raw5m, tick) {
 
 async function askGroqAgent(sig) {
   const s = state.settings;
-  if (!s.useAi || !s.groqKey) return { approve: true, confidence: 75, reason: "Quant consensus active." };
-  if (Date.now() - state.lastGroqAt < 6000) return { approve: true, confidence: 72, reason: "Rate-shield fast pass." };
+  if (!s.useAi || !s.groqKey) return { approve: true, confidence: 75, reason: `15m+BTC Aligned (${sig.htfBias})` };
+  if (Date.now() - state.lastGroqAt < 6000) return { approve: true, confidence: 72, reason: "Rate-shield pass." };
   state.lastGroqAt = Date.now();
 
   const modelName = (s.groqModel || "openai/gpt-oss-20b").trim();
   const reqBody = {
     model: modelName,
     messages: [
-      { role: "system", content: "Crypto perpetuals scalp risk AI. Reply ONLY raw JSON: {\"approve\":true|false,\"confidence\":0-100,\"reason\":\"short\"}" },
-      { role: "user", content: `${sig.sym} 1m scalp ${sig.side.toUpperCase()} | Quant=${sig.agreeCount}/9 | 5mTrend=${sig.htfBias} | RSI=${sig.rsi.toFixed(1)} | ATR=${sig.atrPct.toFixed(2)}% | Vol=${sig.volRatio.toFixed(2)}x | Spread=${sig.spreadBps.toFixed(1)}bps.` },
+      { role: "system", content: 'Crypto scalp AI. Reply ONLY raw JSON: {"approve":true|false,"confidence":0-100,"reason":"short"}' },
+      { role: "user", content: `${sig.sym} 1m ${sig.side.toUpperCase()} | Quant=${sig.agreeCount}/9 | 15m=${sig.htfBias} | BTC=${state.btcBias} | RSI=${sig.rsi.toFixed(1)} | ExtEMA=${sig.extAtr.toFixed(2)}ATR | Vol=${sig.volRatio.toFixed(2)}x.` },
     ],
     temperature: 0.1, max_completion_tokens: 700, response_format: { type: "json_object" },
   };
@@ -338,7 +363,7 @@ async function askGroqAgent(sig) {
     const conf = Number(parsed.confidence || 50);
     return { approve: Boolean(parsed.approve) && conf >= 58, confidence: conf, reason: String(parsed.reason || "OK") };
   } catch (e) {
-    return { approve: true, confidence: 65, reason: `Groq fallback: ${e.message}` };
+    return { approve: true, confidence: 65, reason: `Quant fallback: ${e.message}` };
   }
 }
 
@@ -424,7 +449,7 @@ async function openScalp(instId, side, price, atr1, consensus, reason) {
   await syncExchangeSL(instId, side, szStr, slPx);
   savePersisted();
   logMsg(`OPEN ${side.toUpperCase()} ${instId} (${consensus.toFixed(2)}) @ ${fillPx} | TP=${tpPx} | SL=${slPx}`);
-  await sendTelegram(`⚡ <b>${side.toUpperCase()} ${instId}</b> (Consensus ${consensus.toFixed(2)})\nEntry: <code>${fillPx}</code>\nTP: <code>${tpPx}</code> | SL: <code>${slPx}</code>\n${reason}`);
+  await sendTelegram(`⚡ <b>${side.toUpperCase()} ${instId}</b> (${s.allocPct}% @ ${s.leverage}x)\nEntry: <code>${fillPx}</code>\nTP: <code>${tpPx}</code> | SL: <code>${slPx}</code>\n${reason}`);
 }
 
 async function closeScalp(instId, exitPx, reason) {
@@ -438,11 +463,11 @@ async function closeScalp(instId, exitPx, reason) {
   if (s.mode === "paper") state.paperEquity += pnl;
   state.realizedPnl += pnl; state.dailyPnl += pnl;
 
+  // Cooldown after ANY trade (10m) so we don't chase the next candle peak
+  state.cooldownUntil[instId] = Date.now() + (pnl < 0 ? s.cooldownMin * 1.5 : s.cooldownMin) * 60000;
+
   if (pnl >= 0) { state.wins++; state.streak = state.streak >= 0 ? state.streak + 1 : 1; }
-  else {
-    state.losses++; state.streak = state.streak <= 0 ? state.streak - 1 : -1;
-    state.cooldownUntil[instId] = Date.now() + s.cooldownMin * 60000;
-  }
+  else { state.losses++; state.streak = state.streak <= 0 ? state.streak - 1 : -1; }
 
   const eqNow = s.mode === "paper" ? state.paperEquity : state.liveEquity;
   if (eqNow > 0 && state.dailyPnl <= -(eqNow * (s.dailyMaxLossPct / 100))) {
@@ -468,7 +493,7 @@ async function manageOpenScalp(instId, markPx) {
   const inst = state.instruments[instId] || { tickSz: 0.0001 };
 
   if ((pos.side === "long" && markPx >= pos.tpPx) || (pos.side === "short" && markPx <= pos.tpPx)) {
-    await closeScalp(instId, pos.tpPx, "Take Profit (+2.2R)");
+    await closeScalp(instId, pos.tpPx, "Take Profit (+2.4R)");
     return;
   }
   if (state.settings.mode === "paper" && ((pos.side === "long" && markPx <= pos.slPx) || (pos.side === "short" && markPx >= pos.slPx))) {
@@ -476,26 +501,27 @@ async function manageOpenScalp(instId, markPx) {
     return;
   }
 
-  const R = pos.slDist || pos.entryPx * 0.0065;
+  const R = pos.slDist || pos.entryPx * 0.007;
   let upd = false;
+  // Break-Even at +1.25R (locks +0.25R after fees, avoids premature stops like USELESS +$2.84)
   if (pos.side === "long") {
     if (markPx > pos.highPx) pos.highPx = markPx;
     const peakR = (pos.highPx - pos.entryPx) / R;
-    if (peakR >= 1.6) {
-      const cand = Number(formatTick(pos.entryPx + 0.8 * R, inst.tickSz));
+    if (peakR >= 1.8) {
+      const cand = Number(formatTick(pos.entryPx + 1.0 * R, inst.tickSz));
       if (cand > pos.slPx) { pos.slPx = cand; pos.beLocked = true; upd = true; }
-    } else if (peakR >= 1.0 && !pos.beLocked) {
-      const cand = Number(formatTick(pos.entryPx * 1.0018, inst.tickSz));
+    } else if (peakR >= 1.25 && !pos.beLocked) {
+      const cand = Number(formatTick(pos.entryPx + 0.25 * R, inst.tickSz));
       if (cand > pos.slPx) { pos.slPx = cand; pos.beLocked = true; upd = true; }
     }
   } else {
     if (markPx < pos.lowPx) pos.lowPx = markPx;
     const peakR = (pos.entryPx - pos.lowPx) / R;
-    if (peakR >= 1.6) {
-      const cand = Number(formatTick(pos.entryPx - 0.8 * R, inst.tickSz));
+    if (peakR >= 1.8) {
+      const cand = Number(formatTick(pos.entryPx - 1.0 * R, inst.tickSz));
       if (cand < pos.slPx) { pos.slPx = cand; pos.beLocked = true; upd = true; }
-    } else if (peakR >= 1.0 && !pos.beLocked) {
-      const cand = Number(formatTick(pos.entryPx * 0.9982, inst.tickSz));
+    } else if (peakR >= 1.25 && !pos.beLocked) {
+      const cand = Number(formatTick(pos.entryPx - 0.25 * R, inst.tickSz));
       if (cand < pos.slPx) { pos.slPx = cand; pos.beLocked = true; upd = true; }
     }
   }
@@ -537,58 +563,80 @@ async function mainCycle() {
     const now = Date.now();
     if (now - state.lastFullScanAt >= s.scanIntervalMs) {
       state.lastFullScanAt = now;
-      const cands = [];
 
-      for (let i = 0; i < s.symbols.length; i += 6) {
-        const batch = s.symbols.slice(i, i + 6);
-        await Promise.all(batch.map(async (sym) => {
-          try {
-            const tk = tickMap[sym];
-            if (!tk) return;
-            const [raw1m, raw5m] = await Promise.all([
-              okxPublic(`/api/v5/market/candles?instId=${sym}&bar=${s.timeframe}&limit=60`),
-              okxPublic(`/api/v5/market/candles?instId=${sym}&bar=${s.trendTimeframe}&limit=60`),
-            ]);
-            const sig = evaluate9QuantAgents(sym, raw1m, raw5m, tk);
-            state.marketData[sym] = sig;
-            if (sig.quantConsensus >= 0.60 && !state.positions[sym] && now >= (state.cooldownUntil[sym] || 0)) {
-              cands.push(sig);
+      // Update BTC 15m macro filter first
+      try {
+        const btcRaw15 = await okxPublic("/api/v5/market/candles?instId=BTC-USDT-SWAP&bar=15m&limit=65");
+        const btcC = parseClosedCandles(btcRaw15).map((x) => x.c);
+        if (btcC.length >= 55) {
+          const e21 = computeEMA(btcC, 21), e55 = computeEMA(btcC, 55);
+          const bc = btcC[btcC.length - 1], be21 = e21[e21.length - 1], be55 = e55[e55.length - 1];
+          state.btcBias = bc > be21 && be21 >= be55 * 0.999 ? "BULL" : bc < be21 && be21 <= be55 * 1.001 ? "BEAR" : "FLAT";
+        }
+      } catch {}
+
+      const openCount = Object.keys(state.positions).length;
+      if (openCount >= s.maxPositions) {
+        const firstOpen = Object.values(state.positions)[0];
+        const m = state.marketData[firstOpen.instId];
+        state.activeVerdict = {
+          sym: firstOpen.instId,
+          verdict: firstOpen.side === "long" ? "BUY" : "SELL",
+          consensus: firstOpen.consensus || 0.8,
+          reason: `HOLDING ${openCount}/${s.maxPositions} • BTC ${state.btcBias} • TP/SL Active`,
+          agents: m?.agents || [],
+        };
+        state.scansPerSec = openCount;
+      } else if (!state.dailyHalted) {
+        const cands = [];
+        for (let i = 0; i < s.symbols.length; i += 6) {
+          const batch = s.symbols.slice(i, i + 6);
+          await Promise.all(batch.map(async (sym) => {
+            try {
+              if (state.positions[sym]) return;
+              const tk = tickMap[sym];
+              if (!tk) return;
+              const [raw1m, raw15m] = await Promise.all([
+                okxPublic(`/api/v5/market/candles?instId=${sym}&bar=${s.timeframe}&limit=60`),
+                okxPublic(`/api/v5/market/candles?instId=${sym}&bar=${s.trendTimeframe}&limit=65`),
+              ]);
+              const sig = evaluate9QuantAgents(sym, raw1m, raw15m, tk, state.btcBias);
+              state.marketData[sym] = sig;
+              if (sig.quantConsensus >= 0.60 && now >= (state.cooldownUntil[sym] || 0)) cands.push(sig);
+            } catch {}
+          }));
+          if (i + 6 < s.symbols.length) await sleep(120);
+        }
+
+        cands.sort((a, b) => b.quantConsensus - a.quantConsensus || b.volRatio - a.volRatio);
+        state.topSignals = cands.slice(0, 6).map((c) => ({ sym: c.sym, side: c.side, consensus: c.quantConsensus, rsi: c.rsi, vol: c.volRatio }));
+
+        if (cands.length > 0) {
+          const top = cands[0];
+          if (top.candleTs > (state.lastClosedTs[top.sym] || 0)) {
+            state.lastClosedTs[top.sym] = top.candleTs;
+            state.dailySignals++;
+            const ai = await askGroqAgent(top);
+            const fullCons = Number(((top.agreeCount + (ai.approve ? 1 : 0)) / 10).toFixed(2));
+            const pass = top.macroAligned && ai.approve && fullCons >= s.minConsensus;
+
+            state.activeVerdict = {
+              sym: top.sym,
+              verdict: pass ? (top.side === "long" ? "BUY" : "SELL") : "BLOCK",
+              consensus: fullCons,
+              reason: !top.macroAligned ? `Blocked: Against 15m/BTC (${state.btcBias})` : ai.reason,
+              agents: [...top.agents, { id: "AI", vote: ai.approve ? (top.side === "long" ? 1 : -1) : 0 }],
+            };
+
+            if (pass && Object.keys(state.positions).length < s.maxPositions) {
+              await openScalp(top.sym, top.side, top.lastPx, top.atr1, fullCons, ai.reason);
+            } else if (!pass) {
+              state.dailyBlocked++;
             }
-          } catch {}
-        }));
-        if (i + 6 < s.symbols.length) await sleep(120);
-      }
-
-      cands.sort((a, b) => b.quantConsensus - a.quantConsensus || b.volRatio - a.volRatio);
-      state.topSignals = cands.slice(0, 6).map((c) => ({ sym: c.sym, side: c.side, consensus: c.quantConsensus, rsi: c.rsi, vol: c.volRatio }));
-
-      if (cands.length > 0) {
-        const top = cands[0];
-        if (top.candleTs > (state.lastClosedTs[top.sym] || 0) && top.quantConsensus >= 0.60) {
-          state.lastClosedTs[top.sym] = top.candleTs;
-          state.dailySignals++;
-          const ai = await askGroqAgent(top);
-          const fullCons = Number(((top.agreeCount + (ai.approve ? 1 : 0)) / 10).toFixed(2));
-          const pass = ai.approve && fullCons >= s.minConsensus;
-
-          state.activeVerdict = {
-            sym: top.sym,
-            verdict: pass ? (top.side === "long" ? "BUY" : "SELL") : "BLOCK",
-            consensus: fullCons,
-            reason: ai.reason,
-            agents: [...top.agents, { id: "AI", vote: ai.approve ? (top.side === "long" ? 1 : -1) : 0 }],
-          };
-
-          if (pass && !state.dailyHalted && Object.keys(state.positions).length < s.maxPositions) {
-            await openScalp(top.sym, top.side, top.lastPx, top.atr1, fullCons, ai.reason);
-          } else if (!pass) {
-            state.dailyBlocked++;
-            logMsg(`BLOCK ${top.sym} ${top.side.toUpperCase()} (Cons ${fullCons.toFixed(2)}) | ${ai.reason}`);
           }
         }
+        state.scansPerSec = Math.round(s.symbols.length / Math.max(1, (Date.now() - cycleStart) / 1000));
       }
-      const elapsedSec = Math.max(1, (Date.now() - cycleStart) / 1000);
-      state.scansPerSec = Math.round(s.symbols.length / elapsedSec);
     }
 
     getLivePortfolioStats();
@@ -599,13 +647,28 @@ async function mainCycle() {
 
 function sanitizeState() {
   const s = state.settings, stats = getLivePortfolioStats();
+  let grossWin = 0, grossLoss = 0, wCnt = 0, lCnt = 0;
+  const histAsc = [...state.tradeHistory].reverse();
+  let runEq = stats.totalEquity - state.tradeHistory.reduce((a, h) => a + Number(h.pnl || 0), 0);
+  const equityCurve = [Number(runEq.toFixed(2))];
+  for (const h of histAsc) {
+    const p = Number(h.pnl || 0);
+    runEq += p;
+    equityCurve.push(Number(runEq.toFixed(2)));
+    if (p >= 0) { grossWin += p; wCnt++; } else { grossLoss += Math.abs(p); lCnt++; }
+  }
+  equityCurve.push(Number(stats.totalEquity.toFixed(2)));
+
   return {
     settings: { mode: s.mode, groqModel: s.groqModel, useAi: s.useAi, tgEnabled: s.tgEnabled, symbols: s.symbols, leverage: s.leverage, maxPositions: s.maxPositions, allocPct: s.allocPct, minConsensus: s.minConsensus, dailySignalTarget: s.dailySignalTarget, dailyMaxLossPct: s.dailyMaxLossPct },
-    paused: state.paused, uptimeSec: Math.floor((Date.now() - state.startTime) / 1000),
+    paused: state.paused, btcBias: state.btcBias, uptimeSec: Math.floor((Date.now() - state.startTime) / 1000),
     scans: state.scans, scansPerSec: state.scansPerSec, wins: state.wins, losses: state.losses, streak: state.streak,
     dailySignals: state.dailySignals, dailyBlocked: state.dailyBlocked,
     realizedPnl: state.realizedPnl, unrealizedPnl: stats.unrealizedPnl, totalEquity: stats.totalEquity,
     availBalance: stats.availBalance, totalPnl: stats.totalPnl, totalPnlPct: stats.totalPnlPct, maxDdPct: state.maxDdPct,
+    avgWin: wCnt ? grossWin / wCnt : 0, avgLoss: lCnt ? grossLoss / lCnt : 0,
+    profitFactor: grossLoss > 0 ? grossWin / grossLoss : grossWin > 0 ? 9.99 : 0,
+    equityCurve,
     activeVerdict: state.activeVerdict, topSignals: state.topSignals, marketData: state.marketData,
     positions: state.positions, tradeHistory: state.tradeHistory, logs: state.logs,
   };
@@ -655,7 +718,7 @@ const server = http.createServer(async (req, res) => {
         if (typeof body.tgEnabled === "boolean") s.tgEnabled = body.tgEnabled;
         if (body.tgToken) s.tgToken = body.tgToken.trim();
         if (body.tgChatId) s.tgChatId = body.tgChatId.trim();
-        savePersisted(); if (body.test) await sendTelegram("✅ <b>Astra 10-Agent Meme Desk</b>\nTelegram live!");
+        savePersisted(); if (body.test) await sendTelegram("✅ <b>Astra v13 Sci-Fi Desk</b>\nTelegram live!");
         return sendJson(res, 200, { ok: true, state: sanitizeState() });
       }
       if (urlPath === "/api/settings") {
@@ -688,11 +751,11 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 404, { ok: false, error: "Unknown endpoint" });
     } catch (e) { return sendJson(res, 500, { ok: false, error: e.message }); }
   }
-  sendJson(res, 200, { ok: true, service: "Astra 10-Agent Meme Desk", scans: state.scans });
+  sendJson(res, 200, { ok: true, service: "Astra v13 Pro Desk", scans: state.scans });
 });
 
 loadPersisted();
 server.listen(PORT, "0.0.0.0", () => {
-  logMsg(`Astra 10-Agent Meme Desk listening on port ${PORT}`);
+  logMsg(`Astra v13 Desk listening on port ${PORT}`);
   syncServerAndInstruments().then(() => { mainCycle(); setInterval(mainCycle, state.settings.fastPollMs); });
 });
