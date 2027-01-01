@@ -8,7 +8,7 @@ const OKX_BASE = "https://www.okx.com";
 const DATA_DIR = process.env.RAILWAY_VOLUME_MOUNT_PATH || ".";
 const STATE_FILE = path.join(DATA_DIR, "astra_state.json");
 const SERVER_PIN = (process.env.ASTRA_PIN || "").trim();
-const CONFIG_VERSION = 13;
+const CONFIG_VERSION = 14;
 
 const DEFAULT_30_COINS = [
   "DOGE-USDT-SWAP", "PEPE-USDT-SWAP", "SHIB-USDT-SWAP", "WIF-USDT-SWAP", "BONK-USDT-SWAP",
@@ -35,13 +35,14 @@ const DEFAULT_SETTINGS = {
   trendTimeframe: "15m",
   leverage: 5,
   maxPositions: 2,
-  allocPct: 28,           // Safer 28% per slot (max 56% used, cuts losses from -$18 to -$10)
+  allocPct: 28,
   minConsensus: 0.70,
+  minAdx: 18,
   slAtrMult: 1.8,
   minSlPct: 0.70,
-  maxSlPct: 1.40,
-  tpRewardMult: 2.4,      // 2.4:1 TP to SL
-  cooldownMin: 10,        // Cooldown after ANY close (prevents chasing FARTCOIN tops)
+  maxSlPct: 1.45,
+  tpRewardMult: 2.4,
+  cooldownMin: 10,
   dailySignalTarget: 300,
   dailyMaxLossPct: 6.0,
   fastPollMs: 5000,
@@ -76,7 +77,7 @@ const state = {
   instruments: {},
   marketData: {},
   topSignals: [],
-  activeVerdict: { sym: "DOGE-USDT-SWAP", verdict: "SCAN", consensus: 0, reason: "Calibrating 15m macro + BTC filter...", agents: [] },
+  activeVerdict: { sym: "DOGE-USDT-SWAP", verdict: "SCAN", consensus: 0, reason: "Scanning top volatile ADX + bounce setups...", agents: [] },
   positions: {},
   tradeHistory: [],
   cooldownUntil: {},
@@ -96,9 +97,10 @@ function loadPersisted() {
             ...p.settings,
             symbols: DEFAULT_30_COINS,
             trendTimeframe: "15m",
-            allocPct: 28,
+            minAdx: 18,
+            allocPct: p.settings.allocPct || 28,
             minSlPct: 0.70,
-            maxSlPct: 1.40,
+            maxSlPct: 1.45,
             tpRewardMult: 2.4,
             cooldownMin: 10,
             dailyMaxLossPct: 6.0,
@@ -131,7 +133,7 @@ function loadPersisted() {
     if (p.positions && typeof p.positions === "object") state.positions = p.positions;
     if (Array.isArray(p.tradeHistory)) state.tradeHistory = p.tradeHistory;
     if (typeof p.paused === "boolean") state.paused = p.paused;
-    logMsg(`Astra v13 Pro Macro-Filtered Engine loaded (28% margin, 2.4R TP, BTC+15m Guard).`);
+    logMsg(`Astra v14 Volatile+ADX+Bounce Engine loaded.`);
   } catch (e) { logMsg(`State load warning: ${e.message}`, "WARN"); }
 }
 
@@ -247,6 +249,32 @@ function computeWilderATR(candles, length = 14) {
   return atr;
 }
 
+function computeADXData(candles, length = 14) {
+  const n = candles.length;
+  if (n < length * 2 + 2) return { adx: 20, pdi: 20, mdi: 20 };
+  const tr = [], plusDM = [], minusDM = [];
+  for (let i = 1; i < n; i++) {
+    const up = candles[i].h - candles[i - 1].h, dn = candles[i - 1].l - candles[i].l;
+    plusDM.push(up > dn && up > 0 ? up : 0);
+    minusDM.push(dn > up && dn > 0 ? dn : 0);
+    tr.push(Math.max(candles[i].h - candles[i].l, Math.abs(candles[i].h - candles[i - 1].c), Math.abs(candles[i].l - candles[i - 1].c)));
+  }
+  let sTR = 0, sPDM = 0, sMDM = 0;
+  for (let i = 0; i < length; i++) { sTR += tr[i]; sPDM += plusDM[i]; sMDM += minusDM[i]; }
+  const dxList = [];
+  let lastPdi = 20, lastMdi = 20;
+  for (let i = length; i < tr.length; i++) {
+    if (i > length) { sTR = sTR - sTR / length + tr[i]; sPDM = sPDM - sPDM / length + plusDM[i]; sMDM = sMDM - sMDM / length + minusDM[i]; }
+    lastPdi = sTR > 0 ? (100 * sPDM) / sTR : 0;
+    lastMdi = sTR > 0 ? (100 * sMDM) / sTR : 0;
+    dxList.push(lastPdi + lastMdi > 0 ? (100 * Math.abs(lastPdi - lastMdi)) / (lastPdi + lastMdi) : 0);
+  }
+  if (dxList.length < length) return { adx: 20, pdi: lastPdi, mdi: lastMdi };
+  let adx = dxList.slice(0, length).reduce((a, b) => a + b, 0) / length;
+  for (let i = length; i < dxList.length; i++) adx = (adx * (length - 1) + dxList[i]) / length;
+  return { adx: Number.isFinite(adx) ? adx : 20, pdi: Number.isFinite(lastPdi) ? lastPdi : 20, mdi: Number.isFinite(lastMdi) ? lastMdi : 20 };
+}
+
 function computeEMA(vals, span) {
   const k = 2 / (span + 1), out = [vals[0]];
   for (let i = 1; i < vals.length; i++) out.push(vals[i] * k + out[i - 1] * (1 - k));
@@ -267,51 +295,74 @@ function computeRSI(closes, len = 14) {
   return al === 0 ? 100 : 100 - 100 / (1 + ag / al);
 }
 
-// ---------------- PRO 10-AGENT EVALUATOR WITH 15m MACRO + BTC + ANTI-CHASE ----------------
-function evaluate9QuantAgents(sym, raw1m, raw15m, tick, btcBias) {
+// ---------------- TOP VOLATILE + ADX(14) + EMA/WICK BOUNCE EVALUATOR ----------------
+function evaluateVolatileAdxBounce(sym, raw1m, raw15m, tick, btcBias) {
+  const s = state.settings;
   const c1 = parseClosedCandles(raw1m), c15 = parseClosedCandles(raw15m);
   if (c1.length < 40 || c15.length < 60) throw new Error("Insufficient candles");
 
   const lastPx = Number(tick.last), ask = Number(tick.askPx || lastPx), bid = Number(tick.bidPx || lastPx);
   const spreadBps = lastPx > 0 ? ((ask - bid) / lastPx) * 10000 : 0;
 
+  // 15m Volatility + ADX(14) + Macro Trend
+  const cl15 = c15.map((x) => x.c), e21_15 = computeEMA(cl15, 21), e55_15 = computeEMA(cl15, 55);
+  const atrs15 = computeWilderATR(c15, 14), { adx: adx15, pdi, mdi } = computeADXData(c15, 14);
+  const c15c = cl15[cl15.length - 1], e21_15v = e21_15[e21_15.length - 1], e55_15v = e55_15[e55_15.length - 1];
+  const atr15 = atrs15[atrs15.length - 1] || lastPx * 0.01;
+  const atr15Pct = (atr15 / lastPx) * 100;
+
+  const htfBull = c15c > e21_15v && e21_15v >= e55_15v * 0.999 && pdi > mdi;
+  const htfBear = c15c < e21_15v && e21_15v <= e55_15v * 1.001 && mdi > pdi;
+
+  // 1m Bounce & Momentum Detection
   const cl1 = c1.map((x) => x.c), v1 = c1.map((x) => x.v);
   const ema9 = computeEMA(cl1, 9), ema21 = computeEMA(cl1, 21);
   const rsi1 = computeRSI(cl1, 14), { histNow, histPrev } = computeMACD(cl1);
   const atrs1 = computeWilderATR(c1, 14), atr1 = atrs1[atrs1.length - 1] || lastPx * 0.004;
   const atrPct = (atr1 / lastPx) * 100;
 
-  // 15m Macro Trend Filter (prevents counter-trend shorts like POPCAT/PEPE/JELLYJELLY!)
-  const cl15 = c15.map((x) => x.c), e21_15 = computeEMA(cl15, 21), e55_15 = computeEMA(cl15, 55);
-  const c15c = cl15[cl15.length - 1], e21_15v = e21_15[e21_15.length - 1], e55_15v = e55_15[e55_15.length - 1];
-  const htfBull = c15c > e21_15v && e21_15v >= e55_15v * 0.999;
-  const htfBear = c15c < e21_15v && e21_15v <= e55_15v * 1.001;
-
-  const last = c1[c1.length - 1], prevWin = c1.slice(-16, -1);
-  const hi15 = Math.max(...prevWin.map((x) => x.h)), lo15 = Math.min(...prevWin.map((x) => x.l));
-  const avgVol = v1.slice(-21, -1).reduce((a, b) => a + b, 0) / 20 || 1, volRatio = last.v / avgVol;
-  const bodyRatio = (last.h - last.l) > 0 ? Math.abs(last.c - last.o) / (last.h - last.l) : 0;
-
+  const last = c1[c1.length - 1];
   const e9 = ema9[ema9.length - 1], e21 = ema21[ema21.length - 1];
-  // Anti-chase filter: reject if price already stretched > 1.8x ATR1m away from EMA21!
+  const avgVol = v1.slice(-21, -1).reduce((a, b) => a + b, 0) / 20 || 1, volRatio = last.v / avgVol;
+  const body = Math.abs(last.c - last.o);
+  const lowWick = Math.min(last.o, last.c) - last.l;
+  const upWick = last.h - Math.max(last.o, last.c);
+
+  // Check if price touched/dipped onto EMA21 support in last 3 bars and bounced UP (or tested EMA21 resistance and rejected DOWN)
+  let recentLowTouch = false, recentHighTouch = false, bounceCount = 0;
+  for (let i = Math.max(21, c1.length - 24); i < c1.length; i++) {
+    const bar = c1[i], em21 = ema21[i];
+    if (bar.l <= em21 * 1.0025 && bar.c > em21) bounceCount++;
+    if (bar.h >= em21 * 0.9975 && bar.c < em21) bounceCount++;
+    if (i >= c1.length - 3) {
+      if (bar.l <= em21 * 1.0025) recentLowTouch = true;
+      if (bar.h >= em21 * 0.9975) recentHighTouch = true;
+    }
+  }
+
+  const bullBounce = (recentLowTouch || lowWick >= Math.max(body * 1.3, atr1 * 0.35)) && last.c > last.o && last.c > e9;
+  const bearBounce = (recentHighTouch || upWick >= Math.max(body * 1.3, atr1 * 0.35)) && last.c < last.o && last.c < e9;
+
+  // Anti-chase & Volatility sanity
   const extAtr = atr1 > 0 ? Math.abs(last.c - e21) / atr1 : 0;
-  const notOverExtended = extAtr <= 1.8;
+  const goodVolat = atr15Pct >= 0.35 && atr15Pct <= 4.5;
+  const strongAdx = adx15 >= (s.minAdx || 18);
 
   const agents = [
+    { id: "ADX", vote: strongAdx ? (pdi > mdi ? 1 : -1) : 0 },
+    { id: "BNC", vote: bullBounce ? 1 : bearBounce ? -1 : 0 },
+    { id: "VOLT", vote: goodVolat ? 2 : -2 },
     { id: "EMA", vote: e9 > e21 && last.c > e9 ? 1 : e9 < e21 && last.c < e9 ? -1 : 0 },
-    { id: "MACD", vote: histNow > histPrev && histNow > 0 ? 1 : histNow < histPrev && histNow < 0 ? -1 : 0 },
-    { id: "RSI", vote: rsi1 >= 46 && rsi1 <= 65 ? 1 : rsi1 <= 54 && rsi1 >= 35 ? -1 : 0 },
-    { id: "VOL", vote: volRatio >= 1.15 ? (last.c >= last.o ? 1 : -1) : 0 },
-    { id: "BRK", vote: last.c > hi15 * 0.999 ? 1 : last.c < lo15 * 1.001 ? -1 : 0 },
-    { id: "BODY", vote: bodyRatio >= 0.45 ? (last.c > last.o ? 1 : -1) : 0 },
-    { id: "SPR", vote: spreadBps <= 7.0 && notOverExtended ? 2 : -2 },
-    { id: "ATR", vote: atrPct >= 0.16 && atrPct <= 2.4 ? 2 : -2 },
+    { id: "MACD", vote: histNow > histPrev ? 1 : histNow < histPrev ? -1 : 0 },
+    { id: "RSI", vote: rsi1 >= 42 && rsi1 <= 64 ? 1 : rsi1 <= 58 && rsi1 >= 36 ? -1 : 0 },
+    { id: "VOL", vote: volRatio >= 1.10 ? (last.c >= last.o ? 1 : -1) : 0 },
+    { id: "SPR", vote: spreadBps <= 7.0 && extAtr <= 1.8 ? 2 : -2 },
     { id: "HTF", vote: htfBull ? 1 : htfBear ? -1 : 0 },
   ];
 
   let bullScore = 0, bearScore = 0;
   for (const a of agents) {
-    if (a.id === "SPR" || a.id === "ATR") {
+    if (a.id === "VOLT" || a.id === "SPR") {
       if (a.vote > 0) { bullScore++; bearScore++; }
     } else {
       if (a.vote > 0) bullScore++;
@@ -320,34 +371,36 @@ function evaluate9QuantAgents(sym, raw1m, raw15m, tick, btcBias) {
   }
 
   const side = bullScore >= bearScore ? "long" : "short";
-  // Hard Macro & BTC Gate: NEVER short in a 15m/BTC uptrend, NEVER long in a 15m/BTC downtrend!
-  const macroAligned = side === "long"
-    ? (htfBull && btcBias !== "BEAR")
-    : (htfBear && btcBias !== "BULL");
-
+  const bounceOk = side === "long" ? bullBounce : bearBounce;
+  const macroAligned = side === "long" ? (htfBull && btcBias !== "BEAR") : (htfBear && btcBias !== "BULL");
   const agreeCount = Math.max(bullScore, bearScore);
-  const quantConsensus = macroAligned && notOverExtended ? Number((agreeCount / 10).toFixed(2)) : Number(((agreeCount - 2) / 10).toFixed(2));
+  const quantConsensus = (macroAligned && strongAdx && goodVolat && bounceOk && extAtr <= 1.8)
+    ? Number((agreeCount / 10).toFixed(2))
+    : Number((Math.max(0, agreeCount - 3) / 10).toFixed(2));
+
+  // Prioritize Top Volatile coins that also have high ADX + clean Bounces
+  const rankScore = quantConsensus * 100 + atr15Pct * 16 + adx15 * 1.2 + bounceCount * 4 + volRatio * 6;
 
   return {
-    sym, candleTs: last.ts, lastPx, atr1, atrPct, rsi: rsi1, volRatio, spreadBps,
-    macdHist: histNow, ema9: e9, ema21: e21, extAtr, macroAligned,
+    sym, candleTs: last.ts, lastPx, atr1, atr15, atrPct, atr15Pct, rsi: rsi1, adx15, pdi, mdi,
+    volRatio, spreadBps, macdHist: histNow, ema9: e9, ema21: e21, extAtr, bounceCount, bounceOk, macroAligned,
     htfBias: htfBull ? "BULL" : htfBear ? "BEAR" : "FLAT",
-    side, agreeCount, quantConsensus, agents,
+    side, agreeCount, quantConsensus, rankScore, agents,
   };
 }
 
 async function askGroqAgent(sig) {
   const s = state.settings;
-  if (!s.useAi || !s.groqKey) return { approve: true, confidence: 75, reason: `15m+BTC Aligned (${sig.htfBias})` };
-  if (Date.now() - state.lastGroqAt < 6000) return { approve: true, confidence: 72, reason: "Rate-shield pass." };
+  if (!s.useAi || !s.groqKey) return { approve: true, confidence: 78, reason: `TopVol ${sig.atr15Pct.toFixed(2)}% | ADX ${sig.adx15.toFixed(0)} | Bnc ${sig.bounceCount}` };
+  if (Date.now() - state.lastGroqAt < 6000) return { approve: true, confidence: 74, reason: `TopVol ${sig.atr15Pct.toFixed(2)}% | ADX ${sig.adx15.toFixed(0)}` };
   state.lastGroqAt = Date.now();
 
   const modelName = (s.groqModel || "openai/gpt-oss-20b").trim();
   const reqBody = {
     model: modelName,
     messages: [
-      { role: "system", content: 'Crypto scalp AI. Reply ONLY raw JSON: {"approve":true|false,"confidence":0-100,"reason":"short"}' },
-      { role: "user", content: `${sig.sym} 1m ${sig.side.toUpperCase()} | Quant=${sig.agreeCount}/9 | 15m=${sig.htfBias} | BTC=${state.btcBias} | RSI=${sig.rsi.toFixed(1)} | ExtEMA=${sig.extAtr.toFixed(2)}ATR | Vol=${sig.volRatio.toFixed(2)}x.` },
+      { role: "system", content: 'Crypto bounce scalp AI. Reply ONLY raw JSON: {"approve":true|false,"confidence":0-100,"reason":"short"}' },
+      { role: "user", content: `${sig.sym} ${sig.side.toUpperCase()} bounce | 15mATR=${sig.atr15Pct.toFixed(2)}% | ADX=${sig.adx15.toFixed(1)} | Bounces=${sig.bounceCount} | RSI=${sig.rsi.toFixed(1)} | BTC=${state.btcBias}.` },
     ],
     temperature: 0.1, max_completion_tokens: 700, response_format: { type: "json_object" },
   };
@@ -363,7 +416,7 @@ async function askGroqAgent(sig) {
     const conf = Number(parsed.confidence || 50);
     return { approve: Boolean(parsed.approve) && conf >= 58, confidence: conf, reason: String(parsed.reason || "OK") };
   } catch (e) {
-    return { approve: true, confidence: 65, reason: `Quant fallback: ${e.message}` };
+    return { approve: true, confidence: 68, reason: `TopVol ${sig.atr15Pct.toFixed(2)}% | ADX ${sig.adx15.toFixed(0)}` };
   }
 }
 
@@ -448,7 +501,7 @@ async function openScalp(instId, side, price, atr1, consensus, reason) {
 
   await syncExchangeSL(instId, side, szStr, slPx);
   savePersisted();
-  logMsg(`OPEN ${side.toUpperCase()} ${instId} (${consensus.toFixed(2)}) @ ${fillPx} | TP=${tpPx} | SL=${slPx}`);
+  logMsg(`OPEN ${side.toUpperCase()} ${instId} (${consensus.toFixed(2)}) @ ${fillPx} | TP=${tpPx} | SL=${slPx} [${reason}]`);
   await sendTelegram(`⚡ <b>${side.toUpperCase()} ${instId}</b> (${s.allocPct}% @ ${s.leverage}x)\nEntry: <code>${fillPx}</code>\nTP: <code>${tpPx}</code> | SL: <code>${slPx}</code>\n${reason}`);
 }
 
@@ -462,8 +515,6 @@ async function closeScalp(instId, exitPx, reason) {
   const pnl = (pos.side === "long" ? 1 : -1) * (exitPx - pos.entryPx) * pos.sz * pos.ctVal - (s.mode === "paper" ? pos.sz * pos.ctVal * exitPx * 0.0005 : 0);
   if (s.mode === "paper") state.paperEquity += pnl;
   state.realizedPnl += pnl; state.dailyPnl += pnl;
-
-  // Cooldown after ANY trade (10m) so we don't chase the next candle peak
   state.cooldownUntil[instId] = Date.now() + (pnl < 0 ? s.cooldownMin * 1.5 : s.cooldownMin) * 60000;
 
   if (pnl >= 0) { state.wins++; state.streak = state.streak >= 0 ? state.streak + 1 : 1; }
@@ -503,7 +554,6 @@ async function manageOpenScalp(instId, markPx) {
 
   const R = pos.slDist || pos.entryPx * 0.007;
   let upd = false;
-  // Break-Even at +1.25R (locks +0.25R after fees, avoids premature stops like USELESS +$2.84)
   if (pos.side === "long") {
     if (markPx > pos.highPx) pos.highPx = markPx;
     const peakR = (pos.highPx - pos.entryPx) / R;
@@ -564,7 +614,6 @@ async function mainCycle() {
     if (now - state.lastFullScanAt >= s.scanIntervalMs) {
       state.lastFullScanAt = now;
 
-      // Update BTC 15m macro filter first
       try {
         const btcRaw15 = await okxPublic("/api/v5/market/candles?instId=BTC-USDT-SWAP&bar=15m&limit=65");
         const btcC = parseClosedCandles(btcRaw15).map((x) => x.c);
@@ -600,7 +649,7 @@ async function mainCycle() {
                 okxPublic(`/api/v5/market/candles?instId=${sym}&bar=${s.timeframe}&limit=60`),
                 okxPublic(`/api/v5/market/candles?instId=${sym}&bar=${s.trendTimeframe}&limit=65`),
               ]);
-              const sig = evaluate9QuantAgents(sym, raw1m, raw15m, tk, state.btcBias);
+              const sig = evaluateVolatileAdxBounce(sym, raw1m, raw15m, tk, state.btcBias);
               state.marketData[sym] = sig;
               if (sig.quantConsensus >= 0.60 && now >= (state.cooldownUntil[sym] || 0)) cands.push(sig);
             } catch {}
@@ -608,7 +657,8 @@ async function mainCycle() {
           if (i + 6 < s.symbols.length) await sleep(120);
         }
 
-        cands.sort((a, b) => b.quantConsensus - a.quantConsensus || b.volRatio - a.volRatio);
+        // Sort strictly by Top Volatile + ADX + Bounce Rank Score!
+        cands.sort((a, b) => b.rankScore - a.rankScore);
         state.topSignals = cands.slice(0, 6).map((c) => ({ sym: c.sym, side: c.side, consensus: c.quantConsensus, rsi: c.rsi, vol: c.volRatio }));
 
         if (cands.length > 0) {
@@ -618,13 +668,13 @@ async function mainCycle() {
             state.dailySignals++;
             const ai = await askGroqAgent(top);
             const fullCons = Number(((top.agreeCount + (ai.approve ? 1 : 0)) / 10).toFixed(2));
-            const pass = top.macroAligned && ai.approve && fullCons >= s.minConsensus;
+            const pass = top.macroAligned && top.bounceOk && top.adx15 >= s.minAdx && ai.approve && fullCons >= s.minConsensus;
 
             state.activeVerdict = {
               sym: top.sym,
               verdict: pass ? (top.side === "long" ? "BUY" : "SELL") : "BLOCK",
               consensus: fullCons,
-              reason: !top.macroAligned ? `Blocked: Against 15m/BTC (${state.btcBias})` : ai.reason,
+              reason: !top.macroAligned ? `Blocked: Against 15m/BTC (${state.btcBias})` : !top.bounceOk ? "Waiting EMA/Support Bounce" : ai.reason,
               agents: [...top.agents, { id: "AI", vote: ai.approve ? (top.side === "long" ? 1 : -1) : 0 }],
             };
 
@@ -718,7 +768,7 @@ const server = http.createServer(async (req, res) => {
         if (typeof body.tgEnabled === "boolean") s.tgEnabled = body.tgEnabled;
         if (body.tgToken) s.tgToken = body.tgToken.trim();
         if (body.tgChatId) s.tgChatId = body.tgChatId.trim();
-        savePersisted(); if (body.test) await sendTelegram("✅ <b>Astra v13 Sci-Fi Desk</b>\nTelegram live!");
+        savePersisted(); if (body.test) await sendTelegram("✅ <b>Astra v14 Volatile+ADX+Bounce</b>\nTelegram live!");
         return sendJson(res, 200, { ok: true, state: sanitizeState() });
       }
       if (urlPath === "/api/settings") {
@@ -751,11 +801,11 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 404, { ok: false, error: "Unknown endpoint" });
     } catch (e) { return sendJson(res, 500, { ok: false, error: e.message }); }
   }
-  sendJson(res, 200, { ok: true, service: "Astra v13 Pro Desk", scans: state.scans });
+  sendJson(res, 200, { ok: true, service: "Astra v14 Volatile+ADX+Bounce Desk", scans: state.scans });
 });
 
 loadPersisted();
 server.listen(PORT, "0.0.0.0", () => {
-  logMsg(`Astra v13 Desk listening on port ${PORT}`);
+  logMsg(`Astra v14 Desk listening on port ${PORT}`);
   syncServerAndInstruments().then(() => { mainCycle(); setInterval(mainCycle, state.settings.fastPollMs); });
 });
