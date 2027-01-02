@@ -192,7 +192,6 @@ async function okxPrivate(method, reqPath, bodyObj = null) {
   if (data.code !== "0") throw new Error(data.data?.[0]?.sMsg || data.msg || `OKX code ${data.code}`);
   return data.data;
 }
-
 async function ensureLeverage(instId) {
   if (state.settings.mode === "paper") return;
   const lever = String(state.settings.leverage);
@@ -289,7 +288,7 @@ function evaluate9QuantAgents(sym, raw1m, raw5m, tick) {
 
   const e9 = ema9[ema9.length - 1], e21 = ema21[ema21.length - 1];
   const extAtr = atr1 > 0 ? Math.abs(last.c - e21) / atr1 : 0;
-  const notExtended = extAtr <= 1.65; // Anti-chase cap
+  const notExtended = extAtr <= 1.65;
 
   const agents = [
     { id: "EMA", vote: e9 > e21 && last.c > e9 ? 1 : e9 < e21 && last.c < e9 ? -1 : 0 },
@@ -317,7 +316,6 @@ function evaluate9QuantAgents(sym, raw1m, raw5m, tick) {
   const agreeCount = Math.max(bullScore, bearScore);
   const quantConsensus = notExtended ? Number((agreeCount / 10).toFixed(2)) : Number((Math.max(0, agreeCount - 2) / 10).toFixed(2));
 
-  // Sniper pullback target: wait for 0.35 ATR / EMA9 micro-retest instead of buying the top!
   const inst = state.instruments[sym] || { tickSz: 0.0001 };
   const rawSniper = side === "long"
     ? Math.min(lastPx * 0.9988, Math.max(e21, lastPx - 0.35 * atr1, (last.o + last.c) / 2))
@@ -376,7 +374,6 @@ async function placeOkxMarket(instId, orderSide, szStr, posSideForHedge, reduceO
   }
   return null;
 }
-
 async function cancelExchangeAlgos(instId) {
   if (state.settings.mode === "paper") return;
   const list = await okxPrivate("GET", `/api/v5/trade/orders-algo-pending?instType=SWAP&instId=${instId}&ordType=conditional`);
@@ -433,7 +430,7 @@ async function openScalp(instId, side, price, atr1, consensus, reason) {
   else state.paperEquity -= sz * inst.ctVal * fillPx * 0.0005;
 
   const slDist = Math.min(fillPx * (s.maxSlPct / 100), Math.max(fillPx * (s.minSlPct / 100), s.slAtrMult * (atr1 || fillPx * 0.006)));
-  const tpDist = slDist * s.tpRewardMult; // 1.15R net profit
+  const tpDist = slDist * s.tpRewardMult;
   const slPx = Number(formatTick(side === "long" ? fillPx - slDist : fillPx + slDist, inst.tickSz));
   const tpPx = Number(formatTick(side === "long" ? fillPx + tpDist : fillPx - tpDist, inst.tickSz));
 
@@ -499,7 +496,6 @@ async function manageOpenScalp(instId, markPx) {
 
   const R = pos.slDist || pos.entryPx * 0.0065;
   let upd = false;
-  // Lock +0.40R (~$6) only after hitting +0.85R (prevents early $2.80 exits!)
   if (pos.side === "long") {
     if (markPx > pos.highPx) pos.highPx = markPx;
     const peakR = (pos.highPx - pos.entryPx) / R;
@@ -535,7 +531,6 @@ async function processPendingSnipers(tickMap) {
     const px = Number(tk.last);
     if (state.marketData[sym]) state.marketData[sym].lastPx = px;
 
-    // Cancel if 90s expired or ran away without pulling back
     const runaway = sn.side === "long" ? px > sn.origPx + 0.65 * sn.atr1 : px < sn.origPx - 0.65 * sn.atr1;
     if (now > sn.expiresAt || runaway) {
       delete state.snipers[sym];
@@ -543,7 +538,6 @@ async function processPendingSnipers(tickMap) {
       continue;
     }
 
-    // Trigger Sniper Entry on pullback touch!
     const hit = (sn.side === "long" && px <= sn.targetPx) || (sn.side === "short" && px >= sn.targetPx);
     if (hit) {
       delete state.snipers[sym];
@@ -588,51 +582,19 @@ async function mainCycle() {
 
     const now = Date.now();
     if (now - state.lastFullScanAt >= s.scanIntervalMs) {
-      state.lastFullScanAt = now;
-      const openCount = Object.keys(state.positions).length;
+              cands.sort((a, b) => b.quantConsensus - a.quantConsensus || b.volRatio - a.volRatio);
+        state.topSignals = cands.slice(0, 8).map((x) => ({
+          sym: x.sym, side: x.side, consensus: x.quantConsensus,
+          price: x.lastPx, sniperPx: x.sniperPx, rsi: x.rsi,
+          volRatio: x.volRatio, htfBias: x.htfBias,
+        }));
 
-      if (openCount >= s.maxPositions) {
-        const firstOpen = Object.values(state.positions)[0];
-        const m = state.marketData[firstOpen.instId];
-        state.activeVerdict = {
-          sym: firstOpen.instId,
-          verdict: firstOpen.side === "long" ? "BUY" : "SELL",
-          consensus: firstOpen.consensus || 0.8,
-          reason: `HOLDING ${openCount}/${s.maxPositions} • 1.15R TP Active`,
-          agents: m?.agents || [],
-        };
-        state.scansPerSec = openCount;
-      } else if (!state.dailyHalted) {
-        const cands = [];
-        for (let i = 0; i < s.symbols.length; i += 6) {
-          const batch = s.symbols.slice(i, i + 6);
-          await Promise.all(batch.map(async (sym) => {
-            try {
-              if (state.positions[sym] || state.snipers[sym]) return;
-              const tk = tickMap[sym];
-              if (!tk) return;
-              const [raw1m, raw5m] = await Promise.all([
-                okxPublic(`/api/v5/market/candles?instId=${sym}&bar=${s.timeframe}&limit=60`),
-                okxPublic(`/api/v5/market/candles?instId=${sym}&bar=${s.trendTimeframe}&limit=60`),
-              ]);
-              const sig = evaluate9QuantAgents(sym, raw1m, raw5m, tk);
-              state.marketData[sym] = sig;
-              if (sig.quantConsensus >= 0.60 && now >= (state.cooldownUntil[sym] || 0)) cands.push(sig);
-            } catch {}
-          }));
-          if (i + 6 < s.symbols.length) await sleep(120);
-        }
-
-        cands.sort((a, b) => b.quantConsensus - a.quantConsensus || b.volRatio - a.volRatio);
-        state.topSignals = cands.slice(0, 6).map((c) => ({ sym: c.sym, side: c.side, consensus: c.quantConsensus, rsi: c.rsi, vol: c.volRatio }));
-
-        if (cands.length > 0 && Object.keys(state.snipers).length + openCount < s.maxPositions) {
+        if (cands.length) {
           const top = cands[0];
-          if (top.candleTs > (state.lastClosedTs[top.sym] || 0) && top.quantConsensus >= 0.60) {
-            state.lastClosedTs[top.sym] = top.candleTs;
+          if (top.quantConsensus >= s.minConsensus) {
             state.dailySignals++;
             const ai = await askGroqAgent(top);
-            const fullCons = Number(((top.agreeCount + (ai.approve ? 1 : 0)) / 10).toFixed(2));
+            const fullCons = Number((top.quantConsensus * 0.7 + (ai.confidence / 100) * 0.3).toFixed(2));
             const pass = ai.approve && fullCons >= s.minConsensus;
 
             state.activeVerdict = {
